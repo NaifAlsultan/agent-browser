@@ -5,6 +5,7 @@ mod config;
 mod log;
 mod mcp;
 mod process;
+mod profiles;
 mod sessions;
 mod temp;
 mod tools;
@@ -17,7 +18,7 @@ use browse_core::{Content, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::sessions::Sessions;
+use crate::sessions::{Closed, Sessions};
 
 struct App {
     sessions: Arc<Sessions>,
@@ -28,18 +29,23 @@ struct App {
 impl mcp::Handler for App {
     fn tools(&self) -> Vec<ToolSpec> {
         let mut specs: Vec<ToolSpec> = self.tools.iter().map(|tool| tool.spec()).collect();
+        tools::add_profile(&mut specs, &profiles::list());
         specs.push(tools::close_spec());
         specs
     }
 
-    async fn call(&self, name: &str, arguments: Value, session: &str) -> ToolOutput {
+    async fn call(&self, name: &str, mut arguments: Value, session: &str) -> ToolOutput {
         if name == tools::CLOSE {
-            return ToolOutput::text(if self.sessions.close(session).await {
-                "Closed this session's browser and deleted its profile. The next call starts a fresh browser."
-            } else {
-                "This session had no browser open."
+            return ToolOutput::text(match self.sessions.close(session).await {
+                Closed::Fresh => "Closed this session's browser and deleted its profile. The next call starts a fresh browser.".to_string(),
+                Closed::Saved(profile) => format!("Closed this session's browser. The saved profile {profile:?} keeps its cookies and logins."),
+                Closed::Nothing => "This session had no browser open.".to_string(),
             });
         }
+        let profile = match tools::take_profile(name, &mut arguments) {
+            Ok(profile) => profile,
+            Err(message) => return ToolOutput::error(message),
+        };
         if let Some(message) = tools::not_offered(name) {
             return ToolOutput::error(message);
         }
@@ -50,7 +56,7 @@ impl mcp::Handler for App {
         if listing && !self.sessions.has(session) {
             return ToolOutput::text(r#"{"tabs":[]}"#);
         }
-        let lease = match self.sessions.acquire(session).await {
+        let lease = match self.sessions.acquire(session, profile.as_deref()).await {
             Ok(lease) => lease,
             Err(error) => return ToolOutput::error(format!("{error:#}")),
         };
@@ -81,6 +87,10 @@ fn structure(output: &mut ToolOutput) {
     }
 }
 
+const USAGE: &str = "Usage:
+  agent-browser               Run the MCP server on stdin and stdout
+  agent-browser login [name]  Sign in to sites in a saved profile for agents (default name: main)";
+
 #[tokio::main]
 async fn main() {
     let config = match Config::from_env() {
@@ -91,6 +101,26 @@ async fn main() {
         }
     };
     log::set_debug(config.debug);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] => {}
+        ["login"] | ["login", _] => {
+            let name = args.get(1).map_or(profiles::DEFAULT_NAME, String::as_str);
+            if let Err(error) = profiles::login(&config, name) {
+                eprintln!("{error:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        ["-h" | "--help" | "help"] => {
+            println!("{USAGE}");
+            return;
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    }
     let meta_key = config.session_meta_key.clone();
     crate::log!("server.started", version = mcp::VERSION, pid = std::process::id(), chrome = config.chrome, xvfb = config.xvfb);
     let sessions = match Sessions::new(config) {

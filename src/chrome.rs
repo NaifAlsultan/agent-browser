@@ -23,7 +23,9 @@ pub struct Launch<'a> {
     pub display: &'a str,
     pub xauthority: &'a Path,
     pub window: WorkArea,
-    pub directory: &'a Path,
+    /// The user data directory, and the HOME Chrome gets.
+    pub profile: &'a Path,
+    pub home: &'a Path,
     pub extra_args: &'a [String],
     pub gpu: Gpu,
 }
@@ -109,6 +111,20 @@ pub fn args(launch: &Launch, profile: &Path, has_render_node: bool) -> Vec<Strin
     args
 }
 
+/// `agent-browser login`'s Chrome: an ordinary window on the user's screen, so sites see an ordinary sign-in. It
+/// shares the agents' password store, or their Chrome couldn't decrypt its cookies.
+pub fn login_args(profile: &Path, extra_args: &[String]) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", profile.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-search-engine-choice-screen".into(),
+        "--password-store=basic".into(),
+    ];
+    args.extend(extra_args.iter().cloned());
+    args
+}
+
 const DESKTOP_VARIABLES: &[&str] = &[
     "WAYLAND_DISPLAY",
     "WAYLAND_SOCKET",
@@ -141,21 +157,19 @@ pub fn env(base: impl IntoIterator<Item = (OsString, OsString)>, display: &str, 
 
 impl Chrome {
     pub fn launch(launch: &Launch) -> Result<(Chrome, Pipe)> {
-        let profile = launch.directory.join("profile");
-        let home = launch.directory.join("home");
         let mut dirs = std::fs::DirBuilder::new();
-        dirs.mode(0o700);
-        dirs.create(&profile)?;
-        dirs.create(&home)?;
-        let args = args(launch, &profile, render_node().is_some());
+        dirs.recursive(true).mode(0o700);
+        dirs.create(launch.profile)?;
+        dirs.create(launch.home)?;
+        let args = args(launch, launch.profile, render_node().is_some());
         let (commands_read, commands_write) = process::pipe()?;
         let (events_read, events_write) = process::pipe()?;
         let mut command = Command::new(launch.executable);
         command
             .args(&args)
             .env_clear()
-            .envs(env(std::env::vars_os(), launch.display, launch.xauthority, &home))
-            .current_dir(&home)
+            .envs(env(std::env::vars_os(), launch.display, launch.xauthority, launch.home))
+            .current_dir(launch.home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -219,7 +233,8 @@ mod tests {
             display: "/tmp/.X11-unix/X123",
             xauthority: Path::new("/tmp/x"),
             window: WorkArea { x: 0, y: 32, width: 1920, height: 1048 },
-            directory: Path::new("/tmp/session"),
+            profile: Path::new("/tmp/session/profile"),
+            home: Path::new("/tmp/session/home"),
             extra_args: &EXTRA,
             gpu: Gpu::Auto,
         }
@@ -249,6 +264,15 @@ mod tests {
             ]
         );
         assert!(!args.iter().any(|a| a.contains("remote-debugging-port") || a.contains("enable-automation") || a.contains("headless")));
+    }
+
+    #[test]
+    fn login_is_plain_chrome_with_the_agents_password_store() {
+        let args = login_args(Path::new("/p/chrome"), &["--no-sandbox".to_string()]);
+        assert_eq!(args[0], "--user-data-dir=/p/chrome");
+        assert!(args.contains(&"--password-store=basic".to_string()));
+        assert_eq!(args.last().unwrap(), "--no-sandbox");
+        assert!(!args.iter().any(|a| a.contains("remote-debugging") || a.contains("blink-features") || a.contains("ozone")));
     }
 
     #[test]

@@ -1,24 +1,33 @@
 //! One Chrome per agent session, not contexts in one shared Chrome: sites can detect incognito contexts from their
 //! storage quota, and one crash or hang would take every session down.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use tokio::sync::OnceCell;
 
 use crate::browser::{AgentBrowser, Launch};
 use crate::config::Config;
+use crate::profiles::Profile;
 use crate::temp::ProcessDir;
 use crate::xvfb::Display;
 
 pub const DEFAULT_KEY: &str = "default";
 
+pub enum Closed {
+    Nothing,
+    Fresh,
+    Saved(String),
+}
+
 type Launched = Arc<OnceCell<Result<AgentBrowser, String>>>;
 
 struct Slot {
     browser: Launched,
+    /// The saved profile it uses, if any.
+    profile: Option<String>,
     last_used: Instant,
     busy: usize,
 }
@@ -28,8 +37,9 @@ pub struct Sessions {
     dir: ProcessDir,
     display: tokio::sync::Mutex<Option<Arc<Display>>>,
     slots: Mutex<HashMap<String, Slot>>,
-    /// Sessions whose browser the cap closed, to tell them on their next call.
-    evicted: Mutex<HashSet<String>>,
+    /// Sessions whose browser the cap closed, with its saved profile: to tell them on their next call, and to start
+    /// the new one with the same profile.
+    evicted: Mutex<HashMap<String, Option<String>>>,
 }
 
 /// A session's browser for one call; the session counts as busy (never idle) while it's held.
@@ -62,41 +72,63 @@ impl Sessions {
         let parent = config.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
         let dir = ProcessDir::create(&parent).map_err(|e| anyhow!("can't create a directory in {}: {e}", parent.display()))?;
         let sessions =
-            Arc::new(Sessions { config, dir, display: tokio::sync::Mutex::new(None), slots: Mutex::new(HashMap::new()), evicted: Mutex::new(HashSet::new()) });
+            Arc::new(Sessions { config, dir, display: tokio::sync::Mutex::new(None), slots: Mutex::new(HashMap::new()), evicted: Mutex::new(HashMap::new()) });
         tokio::spawn(reap(Arc::downgrade(&sessions)));
         crate::chrome::warn_about_policies();
         Ok(sessions)
     }
 
-    /// The session's browser, started if it has none (or its Chrome died).
-    pub async fn acquire(self: &Arc<Self>, key: &str) -> Result<Lease> {
+    /// The session's browser, started if it has none (or its Chrome died). `profile` asks for a saved profile, which a
+    /// running browser must already use.
+    pub async fn acquire(self: &Arc<Self>, key: &str, profile: Option<&str>) -> Result<Lease> {
+        let mut profile = profile.map(str::to_string);
         loop {
-            let (cell, evict) = {
+            let (cell, wanted, evict) = {
                 let mut slots = self.slots.lock().unwrap();
+                if let Some(slot) = slots.get(key)
+                    && let Some(asked) = &profile
+                    && slot.profile.as_ref() != Some(asked)
+                {
+                    let running = match &slot.profile {
+                        Some(other) => format!("the saved profile {other:?}"),
+                        None => "a fresh profile".to_string(),
+                    };
+                    bail!("This session's browser already runs with {running}. To use the saved profile {asked:?}, call close first: its tabs close too.");
+                }
+                let wanted = profile.clone().or_else(|| self.evicted.lock().unwrap().get(key).cloned().flatten());
                 let evict = if slots.contains_key(key) || slots.len() < self.config.max_sessions {
                     None
                 } else {
                     let victim = choose_eviction(slots.iter().map(|(k, s)| (k.as_str(), s.last_used, s.busy))).map(str::to_string);
                     victim.and_then(|victim| slots.remove(&victim).map(|slot| (victim, slot)))
                 };
-                let slot = slots.entry(key.to_string()).or_insert_with(|| Slot { browser: Arc::new(OnceCell::new()), last_used: Instant::now(), busy: 0 });
+                let slot = slots.entry(key.to_string()).or_insert_with(|| Slot {
+                    browser: Arc::new(OnceCell::new()),
+                    profile: wanted,
+                    last_used: Instant::now(),
+                    busy: 0,
+                });
                 slot.busy += 1;
                 slot.last_used = Instant::now();
-                (slot.browser.clone(), evict)
+                (slot.browser.clone(), slot.profile.clone(), evict)
             };
             if let Some((victim, slot)) = evict {
                 crate::log!("session.evicted", session = victim, max = self.config.max_sessions);
-                self.evicted.lock().unwrap().insert(victim);
+                self.evicted.lock().unwrap().insert(victim, slot.profile.clone());
                 if let Some(Ok(browser)) = slot.browser.get() {
                     browser.close().await;
                 }
             }
-            let launched = cell.get_or_init(|| async { self.launch(key).await.map_err(|e| format!("{e:#}")) }).await;
+            let launched = cell.get_or_init(|| async { self.launch(key, wanted.as_deref()).await.map_err(|e| format!("{e:#}")) }).await;
             match launched {
                 Ok(browser) if browser.alive() => {
-                    let notice = self.evicted.lock().unwrap().remove(key).then(|| {
+                    let notice = self.evicted.lock().unwrap().remove(key).map(|profile| {
+                        let lost = match profile {
+                            Some(_) => "earlier tabs are gone, but the saved profile kept its cookies and logins",
+                            None => "earlier tabs, cookies and logins are gone",
+                        };
                         format!(
-                            "Note: this session's browser was closed to make room for another session (at most {} run at once), so this call started a fresh one: earlier tabs, cookies and logins are gone.",
+                            "Note: this session's browser was closed to make room for another session (at most {} run at once), so this call started a new one: {lost}.",
                             self.config.max_sessions
                         )
                     });
@@ -104,6 +136,7 @@ impl Sessions {
                 }
                 Ok(browser) => {
                     crate::log!("session.browser-lost", session = key);
+                    profile = wanted;
                     let browser = browser.clone();
                     self.drop_slot(key, &cell);
                     browser.close().await;
@@ -111,7 +144,7 @@ impl Sessions {
                 Err(error) => {
                     let error = error.clone();
                     self.drop_slot(key, &cell);
-                    return Err(anyhow!("The browser didn't start: {error}"));
+                    return Err(anyhow!("{error}"));
                 }
             }
         }
@@ -129,21 +162,24 @@ impl Sessions {
         self.slots.lock().unwrap().contains_key(key)
     }
 
-    async fn launch(&self, key: &str) -> Result<AgentBrowser> {
-        let display = self.display().await?;
+    async fn launch(&self, key: &str, profile: Option<&str>) -> Result<AgentBrowser> {
+        let saved = profile.map(|name| Profile::saved(name)?.hold()).transpose()?;
+        let display = self.display().await.map_err(|e| anyhow!("The browser didn't start: {e:#}"))?;
         let directory = self.dir.session_dir(key)?;
-        crate::log!("session.started", session = key);
+        crate::log!("session.started", session = key, profile = profile.unwrap_or(""));
         AgentBrowser::launch(Launch {
             executable: self.config.chrome.clone(),
             display: display.display.clone(),
             xauthority: display.xauthority.clone(),
             window: display.work_area,
             directory,
+            saved,
             extra_args: self.config.extra_chrome_args.clone(),
             gpu: self.config.gpu,
             human_input: self.config.human_input,
         })
         .await
+        .map_err(|e| anyhow!("The browser didn't start: {e:#}"))
     }
 
     async fn display(&self) -> Result<Arc<Display>> {
@@ -157,8 +193,8 @@ impl Sessions {
         Ok(started)
     }
 
-    /// Ends the session's browser and deletes its profile. False when it had none.
-    pub async fn close(&self, key: &str) -> bool {
+    /// Ends the session's browser and deletes its profile, unless it's a saved one.
+    pub async fn close(&self, key: &str) -> Closed {
         let slot = self.slots.lock().unwrap().remove(key);
         self.evicted.lock().unwrap().remove(key);
         self.end(key, slot).await
@@ -177,14 +213,14 @@ impl Sessions {
         self.end(key, slot).await;
     }
 
-    async fn end(&self, key: &str, slot: Option<Slot>) -> bool {
-        let Some(slot) = slot else { return false };
-        let had = matches!(slot.browser.get(), Some(Ok(_)));
-        if let Some(Ok(browser)) = slot.browser.get() {
-            browser.close().await;
-            crate::log!("session.closed", session = key);
+    async fn end(&self, key: &str, slot: Option<Slot>) -> Closed {
+        let Some(Some(Ok(browser))) = slot.as_ref().map(|slot| slot.browser.get()) else { return Closed::Nothing };
+        browser.close().await;
+        crate::log!("session.closed", session = key);
+        match browser.profile() {
+            Some(name) => Closed::Saved(name.to_string()),
+            None => Closed::Fresh,
         }
-        had
     }
 
     pub async fn shutdown(self: &Arc<Self>) {

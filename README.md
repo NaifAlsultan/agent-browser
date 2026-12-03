@@ -5,6 +5,7 @@ built to be hard for sites to tell apart from a person's.
 
 - **Invisible.** Google Chrome runs on its own virtual display, never on your screen.
 - **Isolated.** Each agent session gets a fresh, temporary profile, deleted when the session ends.
+- **Or signed in.** Sign in to sites once in a saved profile, and agents can use your accounts when a task needs them.
 - **Hard to detect.** Real Chrome with human-like input and a realistic screen and GPU.
 - **Handles bot checks.** Self-clearing challenges are waited out. Agents try CAPTCHAs themselves, and block pages are
   reported to them.
@@ -36,7 +37,7 @@ Measured with Chrome 157 and a GPU. Without a GPU, some of these pages flag the 
 | `webmcp` | Use the tools a site offers agents through WebMCP |
 | `screenshot` | The viewport, the full page or an element, returned or saved to a file |
 | `tabs` | List, open and close tabs |
-| `close` | Close the session's browser and delete its profile |
+| `close` | Close the session's browser and delete its profile (a saved profile is kept) |
 
 Clients with a code mode, like OpenCode, compose several tools in one script; others call them one at a time.
 
@@ -63,6 +64,21 @@ Then add it to your MCP client, for example OpenCode:
 { "mcp": { "servers": { "agent-browser": { "type": "local", "command": ["agent-browser"] } } } }
 ```
 
+## Saved profiles
+
+To let agents use your accounts, sign in to them once:
+
+```bash
+agent-browser login        # or: agent-browser login work
+```
+
+Chrome opens on your screen with a profile for agents. Sign in to the sites they should use, then close the window.
+Agents pass the profile's name (`main` by default) to `navigate` when a task needs your accounts, and their browser
+stays in the background as always. One session uses a profile at a time. Run `login` again to sign in to more sites,
+or delete `~/.local/share/agent-browser/profiles/<name>` to remove one.
+
+Agents can do anything you can on the sites you sign in to.
+
 ## Configuration
 
 | Variable | Default | |
@@ -75,7 +91,7 @@ Then add it to your MCP client, for example OpenCode:
 | `AGENT_BROWSER_MAX_SESSIONS` | `4` | Browsers running at once; a new session closes the least recently used |
 | `AGENT_BROWSER_HUMAN_INPUT` | on | `off` for faster, more detectable input |
 | `AGENT_BROWSER_CHROME_ARGS` | | Extra Chrome flags, such as `--no-sandbox` where user namespaces are unavailable |
-| `AGENT_BROWSER_TMPDIR` | system temp dir | Where profiles go |
+| `AGENT_BROWSER_TMPDIR` | system temp dir | Where fresh profiles go |
 | `AGENT_BROWSER_SESSION_META_KEY` | `ai.opencode/sessionID` | Request `_meta` key that identifies a session |
 | `AGENT_BROWSER_DEBUG` | off | Verbose logs on stderr |
 

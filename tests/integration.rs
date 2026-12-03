@@ -417,6 +417,46 @@ async fn sessions_get_their_own_browsers_and_close_deletes_one() {
 }
 
 #[tokio::test]
+async fn a_saved_profile_keeps_logins_between_sessions_and_serves_one_at_a_time() {
+    let Some(_serial) = serial().await else { return };
+    let fixtures = fixtures().await;
+    let data = std::env::temp_dir().join(format!("agent-browser-data-{}-{}", std::process::id(), rand_suffix()));
+    let saved = data.join("agent-browser/profiles/test");
+    std::fs::create_dir_all(saved.join("chrome")).unwrap();
+    let server = Server::start(&[("XDG_DATA_HOME", data.to_str().unwrap())]).await;
+    let url = format!("{}/form.html", fixtures.url);
+
+    let list = server.request("tools/list", json!({})).await;
+    let navigate = list["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "navigate").unwrap().clone();
+    assert!(navigate["inputSchema"]["properties"]["profile"]["description"].as_str().unwrap().ends_with("Saved: test."), "{navigate}");
+    let missing = server.call("navigate", json!({ "url": url, "profile": "nope" }), A).await;
+    assert!(missing.error && missing.text.contains("no saved profile \"nope\"") && missing.text.contains("Saved profiles: test"), "{}", missing.text);
+    assert!(server.profiles().is_empty());
+
+    server.ok("navigate", json!({ "url": url, "profile": "test" }), A).await;
+    server.ok("eval", json!({ "tab": 1, "expression": "document.cookie = 'who=a; max-age=3600'; localStorage.setItem('who', 'a')" }), A).await;
+    let chromes = processes_with(&format!("--user-data-dir={}", saved.join("chrome").display()));
+    assert!(!chromes.is_empty() && chromes.iter().all(|(_, display)| display.as_deref() != std::env::var("DISPLAY").ok().as_deref()), "{chromes:?}");
+    let busy = server.call("navigate", json!({ "url": url, "profile": "test" }), B).await;
+    assert!(busy.error && busy.text.contains("in use"), "{}", busy.text);
+    let same = server.json("navigate", json!({ "url": url }), A).await;
+    assert_eq!(same["tab"], 2, "navigate without profile goes on in the session's browser");
+    server.ok("navigate", json!({ "url": url }), "ses_fresh").await;
+    let switch = server.call("navigate", json!({ "url": url, "profile": "test" }), "ses_fresh").await;
+    assert!(switch.error && switch.text.contains("already runs with a fresh profile") && switch.text.contains("close"), "{}", switch.text);
+
+    assert!(server.ok("close", json!({}), A).await.contains("saved profile \"test\" keeps its cookies"));
+    assert!(saved.join("chrome/Default").is_dir(), "the saved profile stays");
+    assert!(server.profiles().iter().all(|p| !p.starts_with(A)), "the session's temporary home goes");
+    server.ok("navigate", json!({ "url": url, "profile": "test" }), B).await;
+    assert_eq!(server.json("eval", json!({ "tab": 1, "expression": "localStorage.getItem('who') + ' ' + document.cookie" }), B).await, "a who=a");
+    server.stop().await;
+    assert!(processes_with(&format!("--user-data-dir={}", saved.join("chrome").display())).is_empty(), "Chrome outlived the server");
+    assert!(saved.join("chrome/Default").is_dir());
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+#[tokio::test]
 async fn a_slow_call_in_one_session_doesnt_hold_up_another() {
     let Some(_serial) = serial().await else { return };
     let fixtures = fixtures().await;

@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 use crate::cdp::{BrowserEvent, Connection};
 use crate::chrome::{self, Chrome};
 use crate::config::Gpu;
+use crate::profiles::Held;
 use crate::xvfb::WorkArea;
 
 /// The states of closed tabs kept, so a call that ended with its tab can still read them.
@@ -27,7 +28,9 @@ pub struct Launch {
     pub display: String,
     pub xauthority: PathBuf,
     pub window: WorkArea,
+    /// The session's temporary directory: its home, and its profile unless it has a saved one.
     pub directory: PathBuf,
+    pub saved: Option<Held>,
     pub extra_args: Vec<String>,
     pub gpu: Gpu,
     pub human_input: bool,
@@ -57,6 +60,8 @@ struct Inner {
     chrome: Chrome,
     connection: Arc<Connection>,
     directory: PathBuf,
+    profile: Option<String>,
+    saved: Mutex<Option<Held>>,
     human_input: bool,
     tabs: Mutex<Tabs>,
     closing: AtomicBool,
@@ -72,7 +77,8 @@ impl AgentBrowser {
             display: &launch.display,
             xauthority: &launch.xauthority,
             window: launch.window,
-            directory: &launch.directory,
+            profile: &launch.saved.as_ref().map_or_else(|| launch.directory.join("profile"), |saved| saved.chrome.clone()),
+            home: &launch.directory.join("home"),
             extra_args: &launch.extra_args,
             gpu: launch.gpu,
         });
@@ -88,6 +94,8 @@ impl AgentBrowser {
             chrome,
             connection,
             directory: launch.directory.clone(),
+            profile: launch.saved.as_ref().map(|saved| saved.name.clone()),
+            saved: Mutex::new(launch.saved),
             human_input: launch.human_input,
             tabs: Mutex::new(Tabs { next: 1, ..Tabs::default() }),
             closing: AtomicBool::new(false),
@@ -137,15 +145,25 @@ impl AgentBrowser {
         self.0.chrome.alive() && !self.0.connection.closed()
     }
 
-    /// Closes Chrome and deletes the session's directory (profile and home).
+    /// The saved profile it uses, if any.
+    pub fn profile(&self) -> Option<&str> {
+        self.0.profile.as_deref()
+    }
+
+    /// Closes Chrome and deletes the session's directory: its home, and its profile unless it's a saved one.
     pub async fn close(&self) {
         if self.0.closing.swap(true, Ordering::SeqCst) {
             return;
         }
         if self.0.chrome.alive() {
             let _ = tokio::time::timeout(Duration::from_secs(2), self.0.connection.send("Browser.close", json!({}), None)).await;
+            if self.0.profile.is_some() {
+                let mut exited = self.0.chrome.exited.clone();
+                let _ = tokio::time::timeout(Duration::from_secs(10), exited.wait_for(|gone| *gone)).await;
+            }
         }
         self.0.chrome.kill(Duration::from_secs(3)).await;
+        self.0.saved.lock().unwrap().take();
         crate::temp::remove_dir(&self.0.directory);
         crate::log!("browser.closed", pid = self.0.chrome.pid, removed = !self.0.directory.exists());
     }

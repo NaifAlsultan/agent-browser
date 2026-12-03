@@ -49,10 +49,36 @@ pub fn registry() -> Vec<Arc<dyn Tool>> {
     tools
 }
 
+/// Adds navigate's `profile`, which the server takes out before navigate runs: it picks the browser, not the page.
+pub fn add_profile(specs: &mut [ToolSpec], saved: &[String]) {
+    let Some(properties) = specs.iter_mut().find(|spec| spec.name == "navigate").and_then(|spec| spec.input_schema.get_mut("properties")) else { return };
+    let saved = if saved.is_empty() {
+        "None are saved yet: the user makes one by running `agent-browser login <name>`.".to_string()
+    } else {
+        format!("Saved: {}.", saved.join(", "))
+    };
+    properties["profile"] = json!({
+        "type": "string",
+        "description": format!("Browse with a saved profile, which holds the user's logins and cookies, instead of a fresh one. Use it when the task needs the user's accounts. It applies when this session's browser starts; to switch, call close first. One session at a time can use a saved profile, and close keeps it. {saved}"),
+    });
+}
+
+/// navigate's `profile`, taken out of its arguments.
+pub fn take_profile(tool: &str, arguments: &mut Value) -> Result<Option<String>, String> {
+    if tool != "navigate" {
+        return Ok(None);
+    }
+    match arguments.as_object_mut().and_then(|object| object.remove("profile")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name)),
+        Some(other) => Err(format!("profile must be a saved profile's name, not {other}")),
+    }
+}
+
 pub fn close_spec() -> ToolSpec {
     ToolSpec {
         name: CLOSE.into(),
-        description: "Close this session's browser and delete its profile: its tabs, cookies and storage. Call it when you're done browsing; the next call starts a fresh browser.".into(),
+        description: "Close this session's browser and delete its profile: its tabs, cookies and storage, though a saved profile keeps its cookies and logins. Call it when you're done browsing; the next call starts a new browser.".into(),
         input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         output_schema: None,
     }
@@ -269,6 +295,26 @@ mod tests {
         let screenshot = specs.iter().find(|s| s.name == "screenshot").unwrap();
         assert_eq!(screenshot.input_schema["properties"]["path"]["description"], SCREENSHOT_PATH);
         assert!(screenshot.input_schema["properties"].get("fullPage").is_some());
+    }
+
+    #[test]
+    fn navigate_takes_a_profile_that_the_server_removes() {
+        let mut specs: Vec<ToolSpec> = registry().iter().map(|tool| tool.spec()).collect();
+        add_profile(&mut specs, &["main".to_string(), "work".to_string()]);
+        let navigate = specs.iter().find(|s| s.name == "navigate").unwrap();
+        assert!(navigate.input_schema["properties"]["profile"]["description"].as_str().unwrap().ends_with("Saved: main, work."));
+        add_profile(&mut specs, &[]);
+        let navigate = specs.iter().find(|s| s.name == "navigate").unwrap();
+        assert!(navigate.input_schema["properties"]["profile"]["description"].as_str().unwrap().contains("agent-browser login"));
+
+        let mut args = json!({ "url": "a.test", "profile": "main" });
+        assert_eq!(take_profile("navigate", &mut args), Ok(Some("main".to_string())));
+        assert_eq!(args, json!({ "url": "a.test" }));
+        assert_eq!(take_profile("navigate", &mut args), Ok(None));
+        assert!(take_profile("navigate", &mut json!({ "profile": 1 })).is_err());
+        let mut other = json!({ "profile": "main" });
+        assert_eq!(take_profile("snapshot", &mut other), Ok(None));
+        assert_eq!(other, json!({ "profile": "main" }), "only navigate has it");
     }
 
     #[test]

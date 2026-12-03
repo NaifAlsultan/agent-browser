@@ -1,6 +1,7 @@
-agent-browser is a web browser for visiting sites, searching, reading pages and filling forms: a real Google Chrome in the background with a fresh profile for this session (no logins, cookies or history of the user's), deleted when you call `close`, after 5 minutes without a call, or when the MCP client disconnects.
+agent-browser is a web browser for visiting sites, searching, reading pages and filling forms: a real Google Chrome in the background. By default each session gets a fresh profile (no logins, cookies or history of the user's), deleted when you call `close`, after 5 minutes without a call, or when the MCP client disconnects.
 
 - `navigate` with a `url` and no `tab` opens a background tab and returns its id as `tab`. Pass that `tab` to every other tool. `navigate` with `tab` loads a URL in that tab.
+- When a task needs the user's own accounts, pass a saved profile as `profile` to the first `navigate`: it holds the logins the user made for you, and `navigate`'s `profile` description lists the saved ones. If none fits, ask the user to run `agent-browser login <name>` and sign in. Only one session can use a saved profile at a time, so close it as soon as you're done.
 - Popups a page opens arrive as `newTabs` and are yours. `tabs` lists, opens and closes tabs.
 - Call `snapshot` before acting. Act on its refs (like `e12`) with `click`, `fill`, `type`, `select`, `hover` or `drag`. Refs expire when the page changes: snapshot again.
 - Use the most specific tool: `navigate` for URLs, `press` for keys, `scroll`, `wait_for`. Use `eval` only when nothing else fits.
