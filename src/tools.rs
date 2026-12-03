@@ -40,9 +40,9 @@ pub fn registry() -> Vec<Arc<dyn Tool>> {
             continue;
         }
         tools.push(match name.as_str() {
-            "navigate" => Arc::new(Adjusted { inner: tool, description: Some(NAVIGATE), refused: TAB_OPTIONS }),
-            "screenshot" => Arc::new(Adjusted { inner: tool, description: Some(SCREENSHOT), refused: &["path"] }),
-            "upload" => Arc::new(Adjusted { inner: tool, description: Some(UPLOAD), refused: &[] }),
+            "navigate" => Arc::new(Adjusted { inner: tool, description: Some(NAVIGATE), refused: TAB_OPTIONS, parameters: &[] }),
+            "screenshot" => Arc::new(Adjusted { inner: tool, description: Some(SCREENSHOT), refused: &[], parameters: &[("path", SCREENSHOT_PATH)] }),
+            "upload" => Arc::new(Adjusted { inner: tool, description: Some(UPLOAD), refused: &[], parameters: &[] }),
             _ => tool,
         });
     }
@@ -62,11 +62,12 @@ pub fn close_spec() -> ToolSpec {
 /// The tab options browse's navigate takes, which only mean something in browse's extension.
 const TAB_OPTIONS: &[&str] = &["group", "allowedOrigins", "readOnly", "keepVisible", "keepOpen", "browser", "newWindow", "windowOf"];
 
-/// A browse tool with our description, and without arguments that don't apply here.
+/// A browse tool with our descriptions, and without arguments that don't apply here.
 struct Adjusted {
     inner: Arc<dyn Tool>,
     description: Option<&'static str>,
     refused: &'static [&'static str],
+    parameters: &'static [(&'static str, &'static str)],
 }
 
 #[async_trait]
@@ -79,6 +80,11 @@ impl Tool for Adjusted {
         if let Some(properties) = spec.input_schema.get_mut("properties").and_then(Value::as_object_mut) {
             for key in self.refused {
                 properties.remove(*key);
+            }
+            for (key, description) in self.parameters {
+                if let Some(property) = properties.get_mut(*key) {
+                    property["description"] = json!(description);
+                }
             }
         }
         spec
@@ -95,9 +101,11 @@ impl Tool for Adjusted {
 
 const NAVIGATE: &str = "Open a page. Without `tab` it opens a new tab at `url` and returns its id as `tab`: keep it and pass it to every other tool. With `tab` it goes to `url` in that tab, or back/forward/reload, and waits for the page. Returns JSON: tab, url, title, status (the HTTP status, when known), navigated, from, and when relevant redirects, pending (a navigation still loading when the timeout hit; url is what the tab shows meanwhile), dialog, newTabs, challenge (a bot check or block page was detected; follow its warning) and warning. An HTTP error status is a result, not a failure. A bare host gets https:// (\":3000\" means http://localhost:3000); http(s), about:blank, data:, blob:, file: and view-source: URLs are used as given; javascript: (use eval) and app schemes such as mailto: or tel: are refused.";
 
-const SCREENSHOT: &str = "Capture the tab as an image: the viewport (default), the full page, one element (a snapshot ref, including refs inside iframes, or a selector, resolved exactly like the page tools) or a rectangle (clip, viewport CSS pixels). By default image pixels are CSS pixels, so a point (x, y) in a viewport screenshot is the same (x, y) mouse tools use. Returns the image and {width, height} (actual image pixels); images are scaled down to at most 8000 px per side (a note says so). fullPage on a page taller or wider than the viewport, and clips reaching outside it, make Chrome briefly resize the page (pages see resize events); elements are scrolled into view instead when they fit. labels: true numbers the visible interactive elements on the image (drawn on the PNG, nothing is added to the page) and returns [{label, role, text, context, selector, rect:[x,y,w,h]}] so an element seen in the image can be targeted by selector or by its rect's center.";
+const SCREENSHOT: &str = "Capture the tab as an image: the viewport (default), the full page, one element (a snapshot ref, including refs inside iframes, or a selector, resolved exactly like the page tools) or a rectangle (clip, viewport CSS pixels). By default image pixels are CSS pixels, so a point (x, y) in a viewport screenshot is the same (x, y) mouse tools use. Returns the image and {width, height} (actual image pixels), or with path saves it there and returns {path, bytes, width, height}; images are scaled down to at most 8000 px per side (a note says so). fullPage on a page taller or wider than the viewport, and clips reaching outside it, make Chrome briefly resize the page (pages see resize events); elements are scrolled into view instead when they fit. labels: true numbers the visible interactive elements on the image (drawn on the PNG, nothing is added to the page) and returns [{label, role, text, context, selector, rect:[x,y,w,h]}] so an element seen in the image can be targeted by selector or by its rect's center.";
 
 const UPLOAD: &str = "Set the files of a file input (input[type=file], or its label) without opening the file chooser. It also accepts a button or element that opens a file chooser: it is clicked, then the files are set on the input the chooser would fill. files are absolute paths on this machine, or inline { name, data } objects whose data is the file's bytes as base64. Chrome reads paths straight from disk (no size limit, real input and change events). Inline files are copied in and fit about 10 MB per call, and mixing them with paths copies the paths in too (at most 50 MB per call). The reply's via says whether Chrome read them from disk (paths) or they were copied in (copy).";
+
+const SCREENSHOT_PATH: &str = "Save here instead of returning the image: an absolute path. Missing folders are created, and an existing file is replaced.";
 
 struct TabsTool;
 
@@ -251,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn navigate_and_screenshot_lose_the_arguments_that_dont_apply() {
+    fn navigate_loses_the_arguments_that_dont_apply_and_screenshot_gets_our_path_text() {
         let specs: Vec<ToolSpec> = registry().iter().map(|tool| tool.spec()).collect();
         let navigate = specs.iter().find(|s| s.name == "navigate").unwrap();
         for key in TAB_OPTIONS {
@@ -260,7 +268,7 @@ mod tests {
         assert!(navigate.input_schema["properties"].get("url").is_some());
         assert!(navigate.input_schema["properties"]["tab"]["description"].as_str().unwrap().contains("navigate or tabs"));
         let screenshot = specs.iter().find(|s| s.name == "screenshot").unwrap();
-        assert!(screenshot.input_schema["properties"].get("path").is_none());
+        assert_eq!(screenshot.input_schema["properties"]["path"]["description"], SCREENSHOT_PATH);
         assert!(screenshot.input_schema["properties"].get("fullPage").is_some());
     }
 

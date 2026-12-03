@@ -479,7 +479,7 @@ async fn closes_idle_browsers() {
 }
 
 #[tokio::test]
-async fn uploads_paths_and_inline_files_and_returns_structured_results() {
+async fn uploads_and_saves_files_and_returns_structured_results() {
     use base64::Engine;
     use std::os::unix::fs::PermissionsExt;
     let Some(_serial) = serial().await else { return };
@@ -504,6 +504,12 @@ async fn uploads_paths_and_inline_files_and_returns_structured_results() {
     assert_eq!(files.structured["value"], json!(["b.txt:inline bytes"]), "{}", files.text);
     let tabs = server.call("tabs", json!({}), A).await;
     assert_eq!(tabs.structured["tabs"][0]["title"], "Upload", "{}", tabs.text);
+    let shot = server.tmp.join("shots/new/page.png");
+    let saved = server.json("screenshot", json!({ "tab": 1, "path": shot.display().to_string() }), A).await;
+    assert_eq!(saved["path"], shot.display().to_string(), "{saved}");
+    assert!(std::fs::read(&shot).unwrap().starts_with(b"\x89PNG"));
+    let relative = server.call("screenshot", json!({ "tab": 1, "path": "page.png" }), A).await;
+    assert!(relative.error && relative.text.contains("absolute path"), "{}", relative.text);
     server.stop().await;
 }
 

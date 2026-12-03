@@ -191,6 +191,10 @@ fn check_canonical(roots: &[PathBuf], target: &Path, operation: &str, allow_shar
     let Some(root) = root_of(&resolved, roots).cloned() else {
         bail_user!("{operation}: {} is outside the file roots {}", target.display(), describe(roots));
     };
+    // agent-browser: with / as the root, any path may be used, whoever owns its folders.
+    if root == Path::new("/") {
+        return Ok(resolved);
+    }
     os::check_root_sticky(&root, operation)?;
     if has_non_system_symlink(target, roots)? {
         bail_user!("{operation}: symlink paths are not allowed");
@@ -335,6 +339,10 @@ fn absolute(roots: &[PathBuf], raw: &str, operation: &str) -> anyhow::Result<Pat
     let Some(first) = roots.first() else {
         bail_user!("{operation}: no file roots are configured (add some with {FILE_ROOTS_VARIABLE})")
     };
+    // agent-browser: with / as the root, there's no folder of browse's own for relative paths.
+    if first == Path::new("/") {
+        bail_user!("{operation}: use an absolute path");
+    }
     let base = if os::shared(&std::fs::metadata(first)?) { files_directory(first)? } else { first.clone() };
     normalize(&base.join(raw))
 }
@@ -368,7 +376,7 @@ pub fn prepare(roots: &[PathBuf], path: &Path, operation: &str) -> anyhow::Resul
     for current in directory.ancestors() {
         match lstat(current)? {
             Some(meta) => {
-                if !meta.is_dir() || meta.file_type().is_symlink() || (current != root && os::shared(&meta)) {
+                if !meta.is_dir() || meta.file_type().is_symlink() || (current != root && root != Path::new("/") && os::shared(&meta)) { // agent-browser: any folder under /
                     bail_user!("{}", output_directory_error(current));
                 }
             }

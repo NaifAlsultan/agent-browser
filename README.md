@@ -33,7 +33,7 @@ Measured with Chrome 157 and a GPU. Without a GPU, some of these pages flag the 
 | `wait_for` | Wait for text, an element, a URL or a page load |
 | `dialog` | Answer an alert, confirm or prompt |
 | `upload` | Set a file input's files, from paths on disk or inline data |
-| `screenshot` | The viewport, the full page or an element |
+| `screenshot` | The viewport, the full page or an element, returned or saved to a file |
 | `tabs` | List, open and close tabs |
 | `close` | Close the session's browser and delete its profile |
 

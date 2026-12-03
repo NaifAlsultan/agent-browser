@@ -49,9 +49,9 @@ breaking one, or a goal seems to block something useful, stop and ask the user. 
      (`NOT_OFFERED` in `src/tools.rs`).
    - No arguments that only mean something in browse's extension (tab groups, `allowedOrigins`, `readOnly`,
      `keepVisible`, `keepOpen`, `browser`, `newWindow`, `windowOf`).
-   - `upload` takes inline files and paths anywhere on disk: an agent that can read a file could send it inline
-     anyway. `file_roots` is `/`, and a marked edit in `browse-core/src/files.rs` drops upstream's ownership checks
-     for that root. No tool writes files: screenshot's `path` and `pdf` are left out.
+   - File paths work anywhere on disk: `upload` reads them (or takes inline files), and `screenshot` can save to
+     `path`. An agent trusted with a file could send it inline anyway. `file_roots` is `/`, and marked edits in
+     `browse-core/src/files.rs` drop upstream's ownership checks for that root and require absolute paths.
    - Tools with an output schema return `structuredContent` (`structure` in `src/main.rs`, from browse's relay), so
      code mode gets objects.
    - Downloads are denied in every session.
