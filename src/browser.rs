@@ -119,8 +119,12 @@ impl AgentBrowser {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         connection.send("Target.setDiscoverTargets", json!({ "discover": true }), None).await?;
-        // No agent can reach a downloaded file, and downloads could fill the disk.
-        connection.send("Browser.setDownloadBehavior", json!({ "behavior": "deny" }), None).await?;
+        // Chrome's home is private to the session, so its default folder would be deleted with it.
+        let downloads = match browse_core::files::home_dir() {
+            Some(home) => json!({ "behavior": "allow", "downloadPath": home.join("Downloads") }),
+            None => json!({ "behavior": "deny" }),
+        };
+        connection.send("Browser.setDownloadBehavior", downloads, None).await?;
         // --disable-blink-features shows an "unsupported command-line flag" bar on the startup tab, which shrinks its
         // viewport. Agents get tabs of their own.
         for target in startup {

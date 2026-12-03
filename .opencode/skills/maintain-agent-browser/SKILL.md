@@ -55,7 +55,7 @@ breaking one, or a goal seems to block something useful, stop and ask the user. 
      `browse-core/src/files.rs` drop upstream's ownership checks for that root and require absolute paths.
    - Tools with an output schema return `structuredContent` (`structure` in `src/main.rs`, from browse's relay), so
      code mode gets objects.
-   - Downloads are denied in every session.
+   - Downloads are saved in the user's `~/Downloads`, as in their own Chrome with browse.
    - It's written for OpenCode's code mode, which composes the tools in one script. Clients without a code mode call
      them one at a time.
 8. **Descriptions are read in OpenCode's code mode,** where the tool catalog shows only about the first 120 characters

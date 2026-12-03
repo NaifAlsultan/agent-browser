@@ -515,30 +515,23 @@ async fn uploads_and_saves_files_and_returns_structured_results() {
 }
 
 #[tokio::test]
-async fn refuses_downloads() {
+async fn saves_downloads_in_the_downloads_folder() {
     let Some(_serial) = serial().await else { return };
     let fixtures = fixtures().await;
-    let server = Server::start(&[]).await;
+    let home = std::env::temp_dir().join(format!("agent-browser-home-{}-{}", std::process::id(), rand_suffix()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = Server::start(&[("HOME", home.to_str().unwrap())]).await;
     server.ok("navigate", json!({ "url": format!("{}/form.html", fixtures.url) }), A).await;
     server.ok("eval", json!({ "tab": 1, "world": "main", "expression": "const a = document.createElement('a'); a.href = '/file.bin'; a.textContent = 'Get file'; document.body.prepend(a)" }), A).await;
     server.ok("click", json!({ "tab": 1, "selector": "text=Get file" }), A).await;
-    let _ = server.call("navigate", json!({ "tab": 1, "url": format!("{}/file.bin", fixtures.url) }), A).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let mut written = Vec::new();
-    let mut stack = vec![server.tmp.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() && !path.is_symlink() {
-                stack.push(path);
-            } else if name.contains("file.bin") || name.ends_with(".crdownload") {
-                written.push(path);
-            }
-        }
+    let file = home.join("Downloads/file.bin");
+    let started = std::time::Instant::now();
+    while !file.exists() && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(written.is_empty(), "downloaded: {written:?}");
+    assert_eq!(std::fs::read(&file).ok(), Some(vec![7u8; 4096]), "not downloaded to {}", file.display());
     server.stop().await;
+    std::fs::remove_dir_all(&home).unwrap();
 }
 
 fn x_sockets() -> HashMap<String, u64> {

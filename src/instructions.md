@@ -10,5 +10,6 @@ agent-browser is a web browser for visiting sites, searching, reading pages and 
 - Pages restored from the back/forward cache fire no load event: go back and forward with `navigate` action `back` or `forward` and `waitUntil: "commit"`.
 - `eval` runs in an isolated world the page can't see. `world: "main"` reaches the page's own variables, and the page can notice it.
 - Bot checks that clear themselves are waited out. Try solving a captcha first; if it doesn't clear, use another source or tell the user. Never retry a blocked site in a loop.
+- Files a page downloads are saved in the user's Downloads folder (`~/Downloads`), where you can read them.
 - Password, one-time-code and payment-card values are hidden in snapshots. Don't enter the user's real passwords or card details unless they ask you to.
 - When finished, call `close`: until then, or until it has been idle for 5 minutes, the browser holds hundreds of MB to a few GB of the user's memory. Close it before writing your answer, unless a follow-up about the same pages is likely. Close tabs you no longer need with `tabs` action `close`.
