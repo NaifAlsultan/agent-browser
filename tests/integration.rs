@@ -236,6 +236,7 @@ async fn lists_the_tools_and_instructions() {
             "wait_for",
             "dialog",
             "upload",
+            "webmcp",
             "screenshot",
             "tabs",
             "close"

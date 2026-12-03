@@ -43,8 +43,9 @@ breaking one, or a goal seems to block something useful, stop and ask the user. 
 6. **The server runs no agent-written code.** There's no `execute`, no `browse-script` and no QuickJS/`rquickjs`. `eval`
    runs inside the page, in Chrome. Don't bring `execute` back unless the user asks.
 7. **One small tool surface, the same for every client:** the page tools (navigate, snapshot, click, fill, type,
-   press, select, hover, drag, scroll, eval, wait_for, dialog, upload), `screenshot`, and our `tabs` and `close`.
-   - Not offered: pdf, emulate, webmcp, screenshot_diff, network, console, recording, handoff, demonstrate, status,
+   press, select, hover, drag, scroll, eval, wait_for, dialog, upload, webmcp), `screenshot`, and our `tabs` and
+   `close`.
+   - Not offered: pdf, emulate, screenshot_diff, network, console, recording, handoff, demonstrate, status,
      settings and execute. A call to one fails with a clear message that doesn't point at another removed tool
      (`NOT_OFFERED` in `src/tools.rs`).
    - No arguments that only mean something in browse's extension (tab groups, `allowedOrigins`, `readOnly`,

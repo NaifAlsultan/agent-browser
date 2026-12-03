@@ -15,7 +15,6 @@ pub const TABS: &str = "tabs";
 const NOT_OFFERED: &[(&str, &str)] = &[
     ("pdf", "take a full-page screenshot instead"),
     ("emulate", "the browser presents itself as it is"),
-    ("webmcp", "use the page through its own controls"),
     ("screenshot_diff", "take a screenshot and compare it yourself"),
     ("network", "requests can't be captured"),
     ("console", "the page's console can't be read"),
@@ -224,6 +223,7 @@ mod tests {
                 "wait_for",
                 "dialog",
                 "upload",
+                "webmcp",
                 "screenshot",
                 "tabs",
                 "close"
@@ -245,7 +245,6 @@ mod tests {
             "work-mail",
             "file roots",
             "emulate",
-            "webmcp",
             "the user's",
         ];
         let mut specs: Vec<ToolSpec> = registry().iter().map(|tool| tool.spec()).collect();
