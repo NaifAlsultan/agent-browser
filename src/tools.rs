@@ -2,7 +2,6 @@
 //! handles, since it ends the session's browser).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -14,7 +13,7 @@ pub const TABS: &str = "tabs";
 
 /// browse tools agent-browser leaves out, so a call to one fails clearly.
 const NOT_OFFERED: &[(&str, &str)] = &[
-    ("upload", "files can't be uploaded"),
+    ("pdf", "take a full-page screenshot instead"),
     ("emulate", "the browser presents itself as it is"),
     ("webmcp", "use the page through its own controls"),
     ("screenshot_diff", "take a screenshot and compare it yourself"),
@@ -43,6 +42,7 @@ pub fn registry() -> Vec<Arc<dyn Tool>> {
         tools.push(match name.as_str() {
             "navigate" => Arc::new(Adjusted { inner: tool, description: Some(NAVIGATE), refused: TAB_OPTIONS }),
             "screenshot" => Arc::new(Adjusted { inner: tool, description: Some(SCREENSHOT), refused: &["path"] }),
+            "upload" => Arc::new(Adjusted { inner: tool, description: Some(UPLOAD), refused: &[] }),
             _ => tool,
         });
     }
@@ -55,11 +55,12 @@ pub fn close_spec() -> ToolSpec {
         name: CLOSE.into(),
         description: "Close this session's browser and delete its profile: its tabs, cookies and storage. Call it when you're done browsing; the next call starts a fresh browser.".into(),
         input_schema: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        output_schema: None,
     }
 }
 
 /// The tab options browse's navigate takes, which only mean something in browse's extension.
-const TAB_OPTIONS: &[&str] = &["group", "allowedOrigins", "readOnly", "keepVisible", "keepOpen", "browser"];
+const TAB_OPTIONS: &[&str] = &["group", "allowedOrigins", "readOnly", "keepVisible", "keepOpen", "browser", "newWindow", "windowOf"];
 
 /// A browse tool with our description, and without arguments that don't apply here.
 struct Adjusted {
@@ -96,6 +97,8 @@ const NAVIGATE: &str = "Open a page. Without `tab` it opens a new tab at `url` a
 
 const SCREENSHOT: &str = "Capture the tab as an image: the viewport (default), the full page, one element (a snapshot ref, including refs inside iframes, or a selector, resolved exactly like the page tools) or a rectangle (clip, viewport CSS pixels). By default image pixels are CSS pixels, so a point (x, y) in a viewport screenshot is the same (x, y) mouse tools use. Returns the image and {width, height} (actual image pixels); images are scaled down to at most 8000 px per side (a note says so). fullPage on a page taller or wider than the viewport, and clips reaching outside it, make Chrome briefly resize the page (pages see resize events); elements are scrolled into view instead when they fit. labels: true numbers the visible interactive elements on the image (drawn on the PNG, nothing is added to the page) and returns [{label, role, text, context, selector, rect:[x,y,w,h]}] so an element seen in the image can be targeted by selector or by its rect's center.";
 
+const UPLOAD: &str = "Set the files of a file input (input[type=file], or its label) without opening the file chooser. It also accepts a button or element that opens a file chooser: it is clicked, then the files are set on the input the chooser would fill. files are absolute paths on this machine, or inline { name, data } objects whose data is the file's bytes as base64. Chrome reads paths straight from disk (no size limit, real input and change events). Inline files are copied in and fit about 10 MB per call, and mixing them with paths copies the paths in too (at most 50 MB per call). The reply's via says whether Chrome read them from disk (paths) or they were copied in (copy).";
+
 struct TabsTool;
 
 #[async_trait]
@@ -109,11 +112,22 @@ impl Tool for TabsTool {
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "new", "close"], "description": "What to do. Defaults to list." },
                     "url": { "type": "string", "description": "new: the URL to open (else about:blank)." },
-                    "tab": { "type": "integer", "description": "close: the tab to close." },
-                    "tabs": { "type": "array", "items": { "type": "integer" }, "description": "close: several tabs to close." },
+                    "tab": { "type": ["integer", "string"], "description": "close: the tab to close." },
+                    "tabs": { "type": "array", "items": { "type": ["integer", "string"] }, "description": "close: several tabs to close." },
                 },
                 "additionalProperties": false,
             }),
+            output_schema: Some(json!({
+                "type": "object",
+                "properties": {
+                    "tabs": { "type": "array", "items": { "type": "object" }, "description": "list: the tabs." },
+                    "tab": { "type": "integer", "description": "new: the tab id: pass it as `tab` to every other tool." },
+                    "url": { "type": "string" },
+                    "title": { "type": "string" },
+                    "closed": { "type": "array", "items": { "type": "integer" }, "description": "close: the tabs closed." },
+                    "failed": { "type": "array", "items": { "type": "object" }, "description": "close: the tabs that couldn't be closed, with why." },
+                },
+            })),
         }
     }
 
@@ -121,15 +135,7 @@ impl Tool for TabsTool {
         let text = |value: Value| ToolOutput::text(value.to_string());
         match args.get("action").and_then(Value::as_str).unwrap_or("list") {
             "list" => {
-                let mut tabs = ctx.browser.tabs().await?;
-                // Chrome doesn't always announce title changes.
-                for tab in &mut tabs {
-                    let Ok(cdp) = ctx.browser.cdp(tab.tab).await else { continue };
-                    if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), cdp.send("Target.getTargetInfo", json!({}), None)).await {
-                        tab.url = info["targetInfo"]["url"].as_str().unwrap_or(&tab.url).to_string();
-                        tab.title = info["targetInfo"]["title"].as_str().unwrap_or(&tab.title).to_string();
-                    }
-                }
+                let tabs = ctx.browser.tabs().await?;
                 Ok(text(json!({ "tabs": tabs.iter().map(tab_json).collect::<Vec<_>>() })))
             }
             "new" => match args.get("url").and_then(Value::as_str).filter(|url| !url.trim().is_empty()) {
@@ -143,13 +149,13 @@ impl Tool for TabsTool {
             "close" => {
                 let mut picked = Vec::new();
                 if let Some(tab) = args.get("tab").filter(|v| !v.is_null()) {
-                    picked.push(tab.as_i64().ok_or_else(|| anyhow::anyhow!("tab must be an integer tab id, not {tab}"))?);
+                    picked.push(browse_core::tab_arg(tab)?);
                 }
                 match args.get("tabs") {
                     None | Some(Value::Null) => {}
                     Some(Value::Array(list)) => {
                         for tab in list {
-                            picked.push(tab.as_i64().ok_or_else(|| anyhow::anyhow!("tabs must be integer tab ids, not {tab}"))?);
+                            picked.push(browse_core::tab_arg(tab)?);
                         }
                     }
                     Some(other) => bail!("tabs must be an array of tab ids, not {other}"),
@@ -209,6 +215,7 @@ mod tests {
                 "eval",
                 "wait_for",
                 "dialog",
+                "upload",
                 "screenshot",
                 "tabs",
                 "close"
@@ -229,7 +236,6 @@ mod tests {
             "chosen id",
             "work-mail",
             "file roots",
-            "upload",
             "emulate",
             "webmcp",
             "the user's",
@@ -248,11 +254,11 @@ mod tests {
     fn navigate_and_screenshot_lose_the_arguments_that_dont_apply() {
         let specs: Vec<ToolSpec> = registry().iter().map(|tool| tool.spec()).collect();
         let navigate = specs.iter().find(|s| s.name == "navigate").unwrap();
-        for key in ["group", "allowedOrigins", "readOnly", "keepVisible", "keepOpen", "browser"] {
+        for key in TAB_OPTIONS {
             assert!(navigate.input_schema["properties"].get(key).is_none(), "{key}");
         }
         assert!(navigate.input_schema["properties"].get("url").is_some());
-        assert_eq!(navigate.input_schema["properties"]["tab"]["type"], "integer");
+        assert!(navigate.input_schema["properties"]["tab"]["description"].as_str().unwrap().contains("navigate or tabs"));
         let screenshot = specs.iter().find(|s| s.name == "screenshot").unwrap();
         assert!(screenshot.input_schema["properties"].get("path").is_none());
         assert!(screenshot.input_schema["properties"].get("fullPage").is_some());
@@ -260,17 +266,7 @@ mod tests {
 
     #[test]
     fn tabs_return_only_what_applies_here() {
-        let mut tab = TabInfo {
-            tab: 3,
-            url: "https://a.test/".into(),
-            title: "A".into(),
-            lent: false,
-            chosen: None,
-            opener: None,
-            last_used: None,
-            busy: false,
-            options: TabOptions::default(),
-        };
+        let mut tab = TabInfo { tab: 3, url: "https://a.test/".into(), title: "A".into(), ..TabInfo::default() };
         assert_eq!(tab_json(&tab), json!({ "tab": 3, "url": "https://a.test/", "title": "A" }));
         tab.opener = Some(1);
         assert_eq!(tab_json(&tab), json!({ "tab": 3, "url": "https://a.test/", "title": "A", "opener": 1 }));

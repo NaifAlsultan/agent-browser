@@ -1,164 +1,130 @@
-//! The tab's CDP screencast for recordings (port of
-//! cli/src/recording-relay/screencast.ts), plus writing frames to Matroska and the optional ffmpeg transcode.
+//! Protocol-agnostic recording output pipeline: consumes `Screencast` when a driver provides one, or polyfills by
+//! polling `TabDriver::screenshot`, writes MJPEG Matroska, and optionally transcodes with ffmpeg.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as SyncMutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use browse_core::Cdp;
-use serde_json::{Value, json};
-use tokio::sync::{Semaphore, broadcast, oneshot};
+use browse_core::{
+    ImageFormat, ScreencastFrame, ScreencastOptions, Screenshot, ScreenshotArea, Subscription, TabDriver,
+};
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::bail_user;
 use crate::mkv::{MjpegWriter, jpeg_size};
 
-/// How long a screencast may stay silent before screenshots stand in for it.
-const FALLBACK_GRACE: Duration = Duration::from_millis(1_500);
-/// How long the screencast may go quiet mid-recording before screenshots fill in.
-const QUIET_GRACE: Duration = Duration::from_millis(400);
-/// Longest wait for one fallback screenshot.
-const MAX_FALLBACK_WAIT: Duration = Duration::from_secs(3);
-/// Slowest fallback rate while screenshots keep coming back identical.
-const MAX_FALLBACK_BACKOFF: Duration = Duration::from_secs(1);
-/// Screenshots are slower than screencast frames; this many per second at most.
-const MAX_FALLBACK_FRAME_RATE: u32 = 10;
-/// Never run more than this many ffmpeg processes at once; each is already multithreaded.
 static FFMPEG: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
-#[derive(Clone)]
-pub(crate) struct Frame {
-    pub jpeg: Arc<Vec<u8>>,
-    /// The compositor surface's CSS width, when Chrome reported it.
-    pub device_width: Option<f64>,
-    pub device_height: Option<f64>,
-    pub at: Instant,
-    /// Taken with Page.captureScreenshot because the screencast sent nothing (a tab Chrome doesn't paint).
-    pub fallback: bool,
-}
+pub(crate) type Frame = ScreencastFrame;
 
 pub(crate) trait FrameSink: Send + 'static {
     fn frame(&mut self, frame: Frame);
 }
 
 pub(crate) struct Screencast {
-    stop: Option<oneshot::Sender<()>>,
+    stop_tx: Option<oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Screencast {
     pub async fn start<S: FrameSink>(
-        cdp: Arc<dyn Cdp>,
+        driver: Arc<dyn TabDriver>,
         frame_rate: u32,
         quality: u32,
         sink: Arc<SyncMutex<S>>,
     ) -> anyhow::Result<Self> {
-        let mut events = cdp.events();
-        cdp.send("Page.startScreencast", json!({ "format": "jpeg", "quality": quality, "everyNthFrame": 1 }), None)
-            .await?;
-        let (stop, mut stopped) = oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let interval = Duration::from_millis(1_000 / frame_rate.clamp(1, MAX_FALLBACK_FRAME_RATE) as u64);
-            // Screenshots stand in whenever the screencast goes quiet: Chrome stops painting background and
-            // occluded tabs, and sends nothing while a page doesn't change. Identical screenshots back off.
-            let mut next_fallback = tokio::time::Instant::now() + FALLBACK_GRACE;
-            let mut backoff = interval;
-            let mut previous: Option<Arc<Vec<u8>>> = None;
-            loop {
-                tokio::select! {
-                    _ = &mut stopped => break,
-                    event = events.recv() => match event {
-                        Ok(event) if event.method == "Page.screencastFrame" && event.session_id.is_none() => {
-                            next_fallback = tokio::time::Instant::now() + QUIET_GRACE;
-                            backoff = interval;
-                            if let Some(id) = event.params.get("sessionId").cloned() {
-                                let ack = cdp.clone();
-                                tokio::spawn(async move {
-                                    let _ = ack.send("Page.screencastFrameAck", json!({ "sessionId": id }), None).await;
-                                });
-                            }
-                            if let Some(frame) = decode_frame(&event.params, false) {
-                                previous = Some(frame.jpeg.clone());
-                                sink.lock().unwrap().frame(frame);
-                            }
+        let (stop_tx, mut stopped) = oneshot::channel::<()>();
+        let task = if let Some(sc) = driver.capture().screencast() {
+            let mut sub: Subscription<ScreencastFrame> = sc
+                .start(ScreencastOptions { frame_rate, quality })
+                .await?;
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        frame = sub.recv() => match frame {
+                            Some(frame) => sink.lock().unwrap().frame(frame),
+                            None => break,
                         }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    },
-                    _ = tokio::time::sleep_until(next_fallback) => {
-                        let started = tokio::time::Instant::now();
-                        let shot = tokio::time::timeout(MAX_FALLBACK_WAIT, cdp.send("Page.captureScreenshot", json!({
-                            "format": "jpeg", "quality": quality, "fromSurface": true, "captureBeyondViewport": false
-                        }), None)).await;
-                        if let Ok(Ok(shot)) = shot
-                            && let Some(frame) = decode_frame(&shot, true) {
-                                let unchanged = previous.as_ref().is_some_and(|previous| **previous == *frame.jpeg);
-                                backoff = if unchanged { (backoff * 2).min(MAX_FALLBACK_BACKOFF) } else { interval };
-                                previous = Some(frame.jpeg.clone());
-                                sink.lock().unwrap().frame(frame);
-                            }
-                        next_fallback = started + backoff;
                     }
                 }
-            }
-            let _ = cdp.send("Page.stopScreencast", json!({}), None).await;
-        });
-        Ok(Self { stop: Some(stop), task: Some(task) })
+                sub.stop().await;
+            })
+        } else {
+            let interval = Duration::from_millis(1_000 / frame_rate.clamp(1, 10) as u64);
+            tokio::spawn(async move {
+                let mut next = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = &mut stopped => break,
+                        _ = tokio::time::sleep_until(next) => {
+                            let shot = Screenshot {
+                                format: ImageFormat::Jpeg,
+                                quality: Some(quality as i64),
+                                area: ScreenshotArea::Viewport,
+                                scale: 1.0,
+                            };
+                            // A screenshot that never answers must not keep the task alive past stop.
+                            let image = tokio::select! {
+                                _ = &mut stopped => break,
+                                image = driver.screenshot(shot) => image,
+                            };
+                            if let Ok(image) = image {
+                                // The screenshot is at device resolution, like a screencast frame's surface.
+                                let size = jpeg_size(&image.bytes);
+                                sink.lock().unwrap().frame(ScreencastFrame {
+                                    jpeg: Arc::new(image.bytes),
+                                    device_width: size.map(|(w, _)| w as f64),
+                                    device_height: size.map(|(_, h)| h as f64),
+                                    at: Instant::now(),
+                                    fallback: true,
+                                });
+                            }
+                            next = tokio::time::Instant::now() + interval;
+                        }
+                    }
+                }
+            })
+        };
+        Ok(Self { stop_tx: Some(stop_tx), task: Some(task) })
     }
 
-    /// Stops the screencast and waits until no more frames reach the sink.
     pub async fn stop(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
         }
-        if let Some(task) = self.task.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        if let Some(handle) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
     }
 }
 
 impl Drop for Screencast {
     fn drop(&mut self) {
-        // Stopping lets the task send Page.stopScreencast itself.
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
         }
     }
 }
 
-fn decode_frame(params: &Value, fallback: bool) -> Option<Frame> {
-    let data = params.get("data").and_then(Value::as_str)?;
-    let jpeg = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-    Some(Frame {
-        jpeg: Arc::new(jpeg),
-        device_width: params.pointer("/metadata/deviceWidth").and_then(Value::as_f64),
-        device_height: params.pointer("/metadata/deviceHeight").and_then(Value::as_f64),
-        at: Instant::now(),
-        fallback,
-    })
+pub(crate) async fn still(driver: &dyn TabDriver, quality: u32) -> anyhow::Result<Vec<u8>> {
+    Ok(driver
+        .screenshot(Screenshot {
+            format: ImageFormat::Jpeg,
+            quality: Some(quality as i64),
+            area: ScreenshotArea::Viewport,
+            scale: 1.0,
+        })
+        .await?
+        .bytes)
 }
 
-/// A single JPEG of the tab, for recordings that ended before any frame arrived.
-pub(crate) async fn still(cdp: &dyn Cdp, quality: u32) -> anyhow::Result<Vec<u8>> {
-    let shot = cdp
-        .send(
-            "Page.captureScreenshot",
-            json!({ "format": "jpeg", "quality": quality, "fromSurface": true, "captureBeyondViewport": false }),
-            None,
-        )
-        .await?;
-    let data = shot.get("data").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("no video frames were captured"))?;
-    Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
-}
-
-/// The size to record at: the CSS viewport, rounded down to even numbers for video encoders.
 pub(crate) fn recording_size(viewport: &crate::page::Viewport) -> (u32, u32) {
     ((viewport.width as u32 & !1).max(2), (viewport.height as u32 & !1).max(2))
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Container {
-    /// MJPEG in Matroska, written directly; no ffmpeg needed.
     Mkv,
     Webm,
     Mp4,
@@ -191,7 +157,6 @@ impl Container {
     }
 }
 
-/// Fails fast when a container needs ffmpeg and it isn't installed.
 pub(crate) async fn check_encoder(container: Container) -> anyhow::Result<()> {
     if container == Container::Mkv {
         return Ok(());
@@ -218,8 +183,6 @@ pub(crate) enum WriterMessage {
     Frame { jpeg: Arc<Vec<u8>>, timestamp_ms: u64, duration_ms: u64 },
 }
 
-/// Writes frames from `messages` into `file` (a new, private MJPEG Matroska file) until the channel closes. The track
-/// size comes from the first frame's JPEG.
 pub(crate) fn write_mkv(
     file: std::fs::File,
     messages: std::sync::mpsc::Receiver<WriterMessage>,
@@ -245,9 +208,6 @@ pub(crate) fn write_mkv(
     Ok(WriterResult { frames, pixel_size })
 }
 
-/// Moves a finished MJPEG Matroska file into place, transcoding it with ffmpeg for .webm and .mp4: frames are scaled
-/// to CSS size (`surface_width`), held at a constant `frame_rate`, padded/cropped to `width`×`height` and converted
-/// from MJPEG's full-range yuvj420p to limited-range yuv420p. Outputs end up 0600.
 pub(crate) async fn finalize_output(
     roots: &[PathBuf],
     mkv: &Path,
@@ -307,5 +267,116 @@ pub(crate) async fn finalize_output(
             let _ = std::fs::remove_file(&partial);
             bail_user!("could not run ffmpeg ({error}); record to .mkv instead")
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use async_trait::async_trait;
+    use browse_core::{
+        Arg, BodyKind, CallOptions, CaptureDriver, ConsoleEvent, DragOutcome, DriverError, DriverResult, Eval,
+        Frame as PageFrame, FrameId, Image, KeyEvent, Modifiers, NavigationId, NetworkEvent, NetworkOptions, PageEvent, PointerEvent,
+        PointerStep, Realm, Receiver, RemoteRef, RequestId, Viewport, World,
+    };
+    use tokio::sync::broadcast;
+
+    use super::*;
+
+    /// A tab without a native screencast whose screenshots never answer.
+    struct HungScreenshots;
+
+    #[async_trait]
+    impl CaptureDriver for HungScreenshots {
+        async fn console(&self) -> DriverResult<Subscription<ConsoleEvent>> {
+            Err(DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _opts: NetworkOptions) -> DriverResult<Subscription<NetworkEvent>> {
+            Err(DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _request: &RequestId, _kind: BodyKind) -> DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl TabDriver for HungScreenshots {
+        fn events(&self) -> broadcast::Receiver<PageEvent> {
+            broadcast::channel(1).1
+        }
+        async fn frames(&self) -> DriverResult<Vec<PageFrame>> {
+            Ok(Vec::new())
+        }
+        async fn navigate(&self, _url: &str, _referrer: Option<&str>) -> DriverResult<Option<NavigationId>> {
+            Ok(None)
+        }
+        async fn reload(&self, _bypass_cache: bool) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn traverse_history(&self, _delta: i32) -> DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, _realm: &Realm, _expression: &str, _opts: CallOptions) -> Eval {
+            Err(DriverError::Unsupported("evaluate"))
+        }
+        async fn call(&self, _on: &Receiver, _function: &str, _args: &[Arg], _opts: CallOptions) -> Eval {
+            Err(DriverError::Unsupported("call"))
+        }
+        async fn release(&self, _refs: Vec<RemoteRef>) {}
+        async fn adopt(&self, _node: &RemoteRef, _world: World) -> DriverResult<RemoteRef> {
+            Err(DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _frame: &FrameId) -> DriverResult<RemoteRef> {
+            Err(DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _node: &RemoteRef) -> DriverResult<Option<FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _input: &RemoteRef, _paths: &[PathBuf]) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn pointer(&self, _event: PointerEvent) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _event: KeyEvent) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _text: &str) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(&self, _from: (f64, f64), _to: (f64, f64), _steps: &[PointerStep], _modifiers: Modifiers) -> DriverResult<DragOutcome> {
+            Ok(DragOutcome::Dropped)
+        }
+        async fn answer_dialog(&self, _accept: bool, _text: Option<&str>) -> DriverResult<()> {
+            Ok(())
+        }
+        async fn viewport(&self) -> DriverResult<Viewport> {
+            Err(DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _shot: Screenshot) -> DriverResult<Image> {
+            std::future::pending().await
+        }
+        fn capture(&self) -> &dyn CaptureDriver {
+            self
+        }
+    }
+
+    struct Frames;
+
+    impl FrameSink for Frames {
+        fn frame(&mut self, _frame: Frame) {}
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_fallback_while_a_screenshot_hangs() {
+        let driver: Arc<dyn TabDriver> = Arc::new(HungScreenshots);
+        let mut screencast = Screencast::start(driver.clone(), 10, 80, Arc::new(SyncMutex::new(Frames))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = Instant::now();
+        screencast.stop().await;
+        assert!(started.elapsed() < Duration::from_secs(1), "stop waited {} ms", started.elapsed().as_millis());
+        assert_eq!(Arc::strong_count(&driver), 1, "the polling task let go of the driver");
     }
 }

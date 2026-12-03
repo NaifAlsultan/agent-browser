@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use browse_core::{Browser, Cdp, CdpError, CdpEvent, HandoffResult, TabId, TabInfo, TabOptions, TabState, ToolContext};
+use browse_cdp::{Cdp, CdpError, CdpEvent};
+use browse_core::{TabDriver, ToolContext};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -61,42 +62,17 @@ impl Cdp for FakeCdp {
     }
 }
 
-pub(crate) struct FakeBrowser {
-    cdp: Arc<FakeCdp>,
-    state: Arc<TabState>,
-}
-
-#[async_trait]
-impl Browser for FakeBrowser {
-    async fn open_tab(&self, _: Option<&str>, _: &TabOptions) -> anyhow::Result<TabInfo> {
-        anyhow::bail!("not in tests")
-    }
-    async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
-        Ok(vec![tab()])
-    }
-    async fn close_tab(&self, _: TabId) -> anyhow::Result<()> {
-        Ok(())
-    }
-    async fn cdp(&self, _: TabId) -> anyhow::Result<Arc<dyn Cdp>> {
-        Ok(self.cdp.clone())
-    }
-    async fn state(&self, _: TabId) -> anyhow::Result<Arc<TabState>> {
-        Ok(self.state.clone())
-    }
-    async fn handoff(&self, _: TabId, _: &str) -> anyhow::Result<HandoffResult> {
-        anyhow::bail!("not in tests")
-    }
-    async fn read_only(&self, _: TabId) -> bool {
-        false
-    }
-}
-
-fn tab() -> TabInfo {
-    TabInfo { tab: 1, url: String::new(), title: String::new(), lent: false, opener: None, chosen: None, last_used: None, busy: false, options: TabOptions::default() }
-}
-
 pub(crate) fn context(cdp: Arc<FakeCdp>, roots: Vec<std::path::PathBuf>) -> ToolContext {
-    ToolContext { browser: Arc::new(FakeBrowser { cdp, state: Arc::new(TabState::default()) }), file_roots: roots }
+    context_with_labs(cdp, roots, false)
+}
+
+/// A context whose browser has every Labs feature on (`labs`) or off.
+pub(crate) fn context_with_labs(cdp: Arc<FakeCdp>, roots: Vec<std::path::PathBuf>, labs: bool) -> ToolContext {
+    let driver: Arc<dyn TabDriver> = browse_cdp::CdpTabDriver::new(cdp);
+    ToolContext {
+        browser: Arc::new(browse_core::testing::SingleTabBrowser::new(driver).with_labs(labs)),
+        file_roots: roots,
+    }
 }
 
 /// Calls a tool in the fake's one tab (`tab` 1 unless the arguments name one; `"tab": null` leaves it out).

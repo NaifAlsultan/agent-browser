@@ -25,6 +25,12 @@ const MODERN: &str = "2026-07-28";
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
+const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+/// The Skills extension (SEP-2640): a client that declares it gets the instructions as one skill instead of as
+/// `instructions`; every other client gets `instructions` and no skill.
+const SKILLS: &str = "io.modelcontextprotocol/skills";
+const SKILL_URI: &str = "skill://agent-browser/SKILL.md";
+const SKILL_DESCRIPTION: &str = "How to browse the web with agent-browser's tools: tabs, snapshot refs, verifying each step, bot checks and closing the browser. Read it before using agent-browser's tools.";
 
 #[async_trait]
 pub trait Handler: Send + Sync + 'static {
@@ -54,6 +60,46 @@ fn listed(mut value: Value) -> Value {
     value
 }
 
+/// Whether a client's capabilities declare the Skills extension.
+fn declares_skills(capabilities: &Value) -> bool {
+    capabilities.get("extensions").and_then(|extensions| extensions.get(SKILLS)).is_some_and(|skills| !skills.is_null())
+}
+
+/// Our capabilities: tools, plus for a client that loads skills, the resources its skill is read through and the
+/// extension.
+fn capabilities(tools: Value, skills: bool) -> Value {
+    if skills { json!({ "tools": tools, "resources": {}, "extensions": { SKILLS: {} } }) } else { json!({ "tools": tools }) }
+}
+
+/// The skill's SKILL.md: frontmatter, then the instructions other clients get.
+fn skill_file() -> String {
+    format!(
+        "---\nname: {NAME}\ndescription: {}\n---\n\n{}\n",
+        serde_json::to_string(SKILL_DESCRIPTION).expect("skill description is a valid JSON string"),
+        INSTRUCTIONS.trim_end()
+    )
+}
+
+fn skill_entry() -> Value {
+    use sha2::{Digest, Sha256};
+    let file = skill_file();
+    let digest: String = Sha256::digest(file.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    json!({
+        "uri": SKILL_URI,
+        "frontmatter": { "name": NAME, "description": SKILL_DESCRIPTION },
+        "resources": [{ "uri": SKILL_URI, "digest": format!("sha256:{digest}"), "size": file.len() }],
+    })
+}
+
+/// The skill and resource methods' error for a URI we don't serve.
+fn unknown(out: &mpsc::UnboundedSender<Value>, id: Value, uri: Option<&str>) {
+    let message = match uri {
+        Some(uri) => format!("Unknown resource: {uri}; agent-browser serves {SKILL_URI}"),
+        None => "uri is required".to_string(),
+    };
+    let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": message } }));
+}
+
 /// Serves until `input` ends. Calls still running then are left to the caller's shutdown.
 pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + Unpin + Send + 'static, handler: Arc<dyn Handler>, meta_key: String) {
     let (out, mut outgoing) = mpsc::unbounded_channel::<Value>();
@@ -72,6 +118,7 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
     };
     let calls: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
     let mut modern = false;
+    let mut skills = false;
     let mut lines = input.lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
@@ -93,40 +140,44 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
             }
             continue;
         };
-        if params.get("_meta").and_then(|meta| meta.get(META_VERSION)).and_then(Value::as_str) == Some(MODERN) {
-            modern = true;
+        if let Some(meta) = params.get("_meta") {
+            if meta.get(META_VERSION).and_then(Value::as_str) == Some(MODERN) {
+                modern = true;
+            }
+            if let Some(capabilities) = meta.get(META_CAPABILITIES) {
+                skills = declares_skills(capabilities);
+            }
         }
         match method.as_str() {
             "initialize" => {
                 modern = false;
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
                 let version = PROTOCOLS.iter().find(|v| **v == asked).unwrap_or(&PROTOCOLS[0]);
-                reply(
-                    &out,
-                    id,
-                    json!({
-                        "protocolVersion": version,
-                        "capabilities": { "tools": { "listChanged": false } },
-                        "serverInfo": { "name": NAME, "version": VERSION },
-                        "instructions": INSTRUCTIONS,
-                    }),
-                );
+                skills = params.get("capabilities").is_some_and(declares_skills);
+                let mut result = json!({
+                    "protocolVersion": version,
+                    "capabilities": capabilities(json!({ "listChanged": false }), skills),
+                    "serverInfo": { "name": NAME, "version": VERSION },
+                });
+                if !skills {
+                    result["instructions"] = json!(INSTRUCTIONS);
+                }
+                reply(&out, id, result);
             }
             "server/discover" => {
                 modern = true;
-                reply(
-                    &out,
-                    id,
-                    json!({
-                        "resultType": "complete",
-                        "supportedVersions": [MODERN, PROTOCOLS[0], PROTOCOLS[1], PROTOCOLS[2], PROTOCOLS[3]],
-                        "capabilities": { "tools": {} },
-                        "instructions": INSTRUCTIONS,
-                        "ttlMs": 0,
-                        "cacheScope": "private",
-                        "_meta": { META_SERVER: { "name": NAME, "version": VERSION } },
-                    }),
-                );
+                let mut result = json!({
+                    "resultType": "complete",
+                    "supportedVersions": [MODERN, PROTOCOLS[0], PROTOCOLS[1], PROTOCOLS[2], PROTOCOLS[3]],
+                    "capabilities": capabilities(json!({}), skills),
+                    "ttlMs": 0,
+                    "cacheScope": "private",
+                    "_meta": { META_SERVER: { "name": NAME, "version": VERSION } },
+                });
+                if !skills {
+                    result["instructions"] = json!(INSTRUCTIONS);
+                }
+                reply(&out, id, result);
             }
             "ping" => reply(&out, id, if modern { json!({ "resultType": "complete" }) } else { json!({}) }),
             "tools/list" => {
@@ -158,7 +209,23 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
                 });
                 calls.insert(key, task.abort_handle());
             }
-            "resources/list" => reply(&out, id, if modern { listed(json!({ "resources": [] })) } else { json!({ "resources": [] }) }),
+            "resources/list" => {
+                let resources =
+                    if skills { json!([{ "uri": SKILL_URI, "name": NAME, "description": SKILL_DESCRIPTION, "mimeType": "text/markdown" }]) } else { json!([]) };
+                reply(&out, id, if modern { listed(json!({ "resources": resources })) } else { json!({ "resources": resources }) });
+            }
+            "resources/read" => match params.get("uri").and_then(Value::as_str) {
+                Some(SKILL_URI) if skills => {
+                    let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": skill_file() }] });
+                    reply(&out, id, if modern { listed(result) } else { result });
+                }
+                uri => unknown(&out, id, uri),
+            },
+            "skills/list" if skills => reply(&out, id, listed(json!({ "skills": [skill_entry()] }))),
+            "skills/get" if skills => match params.get("uri").and_then(Value::as_str) {
+                Some(SKILL_URI) => reply(&out, id, listed(json!({ "skill": skill_entry() }))),
+                uri => unknown(&out, id, uri),
+            },
             "prompts/list" => reply(&out, id, if modern { listed(json!({ "prompts": [] })) } else { json!({ "prompts": [] }) }),
             _ => {
                 let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("Method not found: {method}") } }));
@@ -180,7 +247,7 @@ mod tests {
     #[async_trait]
     impl Handler for Fake {
         fn tools(&self) -> Vec<ToolSpec> {
-            vec![ToolSpec { name: "echo".into(), description: "Echoes.".into(), input_schema: json!({ "type": "object" }) }]
+            vec![ToolSpec { name: "echo".into(), description: "Echoes.".into(), input_schema: json!({ "type": "object" }), output_schema: None }]
         }
 
         async fn call(&self, name: &str, arguments: Value, session: &str) -> ToolOutput {
@@ -264,6 +331,25 @@ mod tests {
         let call = client.receive().await;
         assert_eq!(call["result"]["resultType"], "complete");
         assert!(call["result"]["content"][0]["text"].as_str().unwrap().contains("\"session\":\"default\""));
+    }
+
+    #[tokio::test]
+    async fn a_skills_client_gets_the_skill_instead_of_instructions() {
+        let mut client = Client::start();
+        let capabilities = json!({ "extensions": { SKILLS: {} } });
+        client
+            .send(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": capabilities } }))
+            .await;
+        let init = client.receive().await;
+        assert!(init["result"].get("instructions").is_none());
+        assert!(init["result"]["capabilities"]["extensions"].get(SKILLS).is_some());
+        client.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "skills/list" })).await;
+        assert_eq!(client.receive().await["result"]["skills"][0]["uri"], SKILL_URI);
+        client.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": SKILL_URI } })).await;
+        let text = client.receive().await["result"]["contents"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.starts_with("---\nname: agent-browser\n") && text.contains(INSTRUCTIONS.trim_end()));
+        client.send(json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": { "uri": "skill://other" } })).await;
+        assert_eq!(client.receive().await["error"]["code"], -32602);
     }
 
     #[tokio::test]

@@ -269,15 +269,15 @@ pub fn warning(outcome: &Outcome) -> Option<String> {
         return None;
     }
     let origin = origin_of(&outcome.url);
-    if outcome.recommendation == "report" {
+    if outcome.recommendation == "report" { // agent-browser: was "handoff"
         let still = if outcome.waited_ms > 0 { format!(", still there after {} s", (outcome.waited_ms as f64 / 1000.0).round()) } else { String::new() };
         return Some(format!(
-            "Blocked by a {} {} challenge on {origin} ({}{still}). Don't retry, reload or try to solve it: use another source, or stop and tell the user the site wants a person to pass its check.", // agent-browser: no handoff
+            "Blocked by a {} {} challenge on {origin} ({}{still}). Try solving it first; if it doesn't clear, don't retry-loop or reload — use another source, or stop and tell the user the site wants a person to pass its check.", // agent-browser: no handoff
             outcome.vendor, outcome.kind, outcome.signal
         ));
     }
     Some(format!(
-        "Blocked: {origin} refused the visit ({}, {}). Don't retry or reload in a loop, which makes the block worse: use another source, or stop and tell the user.", // agent-browser: reworded
+        "Blocked: {origin} refused the visit ({}, {}). Don't retry or reload in a loop, which makes the block worse for the user's IP: stop, or tell the user.", // agent-browser: no accounts
         outcome.vendor, outcome.signal
     ))
 }

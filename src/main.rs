@@ -54,12 +54,30 @@ impl mcp::Handler for App {
             Ok(lease) => lease,
             Err(error) => return ToolOutput::error(format!("{error:#}")),
         };
-        let ctx = ToolContext { browser: Arc::new(lease.browser.clone()), file_roots: Vec::new() };
+        let ctx = ToolContext { browser: Arc::new(lease.browser.clone()), file_roots: vec!["/".into()] };
         let mut output = tool.call(ctx, arguments).await.unwrap_or_else(|error| ToolOutput::error(format!("{error:#}")));
+        if tool.spec().output_schema.is_some() {
+            structure(&mut output);
+        }
         if let Some(notice) = &lease.notice {
+            if let Some(Value::Object(structured)) = output.structured_content.as_mut() {
+                structured.insert("notice".into(), Value::String(notice.clone()));
+            }
             output.content.insert(0, Content::Text { text: notice.clone() });
         }
         output
+    }
+}
+
+/// A tool with an outputSchema returns its JSON object as structured content too: clients that read it (OpenCode's
+/// code mode) get the object itself instead of text.
+fn structure(output: &mut ToolOutput) {
+    if output.is_error || output.structured_content.is_some() {
+        return;
+    }
+    let Some(Content::Text { text }) = output.content.first() else { return };
+    if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+        output.structured_content = Some(value);
     }
 }
 

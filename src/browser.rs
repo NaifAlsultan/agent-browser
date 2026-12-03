@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use browse_core::{Browser, Cdp, CdpError, CdpEvent, HandoffResult, TabId, TabInfo, TabOptions, TabState};
+use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -36,6 +37,7 @@ struct Tab {
     target: String,
     session: String,
     cdp: Arc<TabCdp>,
+    driver: Arc<CdpTabDriver>,
     state: Arc<TabState>,
     url: String,
     title: String,
@@ -172,9 +174,10 @@ impl AgentBrowser {
             session: session.clone(),
             events: events.downgrade(),
         });
+        let driver = CdpTabDriver::new(cdp.clone());
         tabs.live.insert(
             id,
-            Tab { target: target.to_string(), session, cdp, state: Arc::new(TabState::default()), url: url.to_string(), title: String::new(), opener },
+            Tab { target: target.to_string(), session, cdp, driver, state: Arc::new(TabState::default()), url: url.to_string(), title: String::new(), opener },
         );
         tabs.front = Some(id);
         crate::debug!("tab.opened", tab = id, target = target, opener = opener.map(|o| o.to_string()).unwrap_or_default());
@@ -192,18 +195,13 @@ impl AgentBrowser {
         self.register(&target, opener, url.unwrap_or("about:blank")).await
     }
 
+    fn tab_cdp(&self, id: TabId) -> Result<Arc<TabCdp>> {
+        let tabs = self.0.tabs.lock().unwrap();
+        Ok(tabs.live.get(&id).ok_or_else(|| missing(&tabs, id))?.cdp.clone())
+    }
+
     fn info(&self, id: TabId, tab: &Tab) -> TabInfo {
-        TabInfo {
-            tab: id,
-            url: tab.url.clone(),
-            title: tab.title.clone(),
-            lent: false,
-            chosen: None,
-            opener: tab.opener,
-            last_used: None,
-            busy: false,
-            options: TabOptions::default(),
-        }
+        TabInfo { tab: id, url: tab.url.clone(), title: tab.title.clone(), opener: tab.opener, ..TabInfo::default() }
     }
 
     fn forget(&self, id: TabId) {
@@ -307,7 +305,7 @@ impl Browser for AgentBrowser {
     async fn open_tab(&self, url: Option<&str>, _options: &TabOptions) -> Result<TabInfo> {
         let id = self.create(None, None).await?;
         if let Some(url) = url {
-            let cdp = self.cdp(id).await?;
+            let cdp = self.tab_cdp(id)?;
             let mut events = cdp.events();
             let _ = cdp.send("Page.enable", json!({}), None).await;
             cdp.send("Page.navigate", json!({ "url": url }), None).await?;
@@ -325,6 +323,17 @@ impl Browser for AgentBrowser {
     }
 
     async fn tabs(&self) -> Result<Vec<TabInfo>> {
+        // Chrome doesn't always announce title changes.
+        if let Ok(Ok(targets)) = tokio::time::timeout(Duration::from_secs(2), self.0.connection.send("Target.getTargets", json!({}), None)).await {
+            let mut tabs = self.0.tabs.lock().unwrap();
+            for info in targets["targetInfos"].as_array().into_iter().flatten() {
+                let target = info["targetId"].as_str().unwrap_or_default();
+                if let Some(tab) = tabs.live.values_mut().find(|tab| tab.target == target) {
+                    tab.url = info["url"].as_str().unwrap_or_default().to_string();
+                    tab.title = info["title"].as_str().unwrap_or_default().to_string();
+                }
+            }
+        }
         let tabs = self.0.tabs.lock().unwrap();
         Ok(tabs.live.iter().map(|(id, tab)| self.info(*id, tab)).collect())
     }
@@ -333,9 +342,9 @@ impl Browser for AgentBrowser {
         self.close_target(tab).await
     }
 
-    async fn cdp(&self, tab: TabId) -> Result<Arc<dyn Cdp>> {
+    async fn tab_driver(&self, tab: TabId) -> Result<Arc<dyn TabDriver>> {
         let tabs = self.0.tabs.lock().unwrap();
-        Ok(tabs.live.get(&tab).ok_or_else(|| missing(&tabs, tab))?.cdp.clone())
+        Ok(tabs.live.get(&tab).ok_or_else(|| missing(&tabs, tab))?.driver.clone())
     }
 
     async fn state(&self, tab: TabId) -> Result<Arc<TabState>> {
@@ -355,6 +364,10 @@ impl Browser for AgentBrowser {
 
     async fn human_input(&self, _tab: TabId) -> bool {
         self.0.human_input
+    }
+
+    async fn connected_locally(&self, _tab: TabId) -> bool {
+        true
     }
 
     async fn read_only(&self, _tab: TabId) -> bool {

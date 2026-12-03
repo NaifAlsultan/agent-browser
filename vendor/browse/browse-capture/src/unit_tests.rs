@@ -234,3 +234,63 @@ async fn every_capture_needs_a_tab() {
         assert!(text.as_str().is_some_and(|t| t.contains("Pass `tab`")), "{name}: {text}");
     }
 }
+
+#[tokio::test]
+async fn pdf_refuses_while_its_lab_is_off_and_saves_when_on() {
+    use base64::Engine;
+    let cdp = FakeCdp::new();
+    cdp.reply("Page.printToPDF", json!({ "data": base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4") }));
+    let root = private_root("pdf");
+    let pdf = tool("pdf");
+
+    let off = crate::testing::context_with_labs(cdp.clone(), vec![root.clone()], false);
+    let (error, value) = call(&off, pdf.as_ref(), json!({ "path": "page.pdf" })).await;
+    assert!(error && value.as_str().unwrap().contains("Labs"), "{value}");
+    assert!(cdp.calls("Page.printToPDF").is_empty());
+
+    let on = crate::testing::context_with_labs(cdp.clone(), vec![root.clone()], true);
+    let (error, value) = call(&on, pdf.as_ref(), json!({ "path": "page.pdf", "format": "Letter" })).await;
+    assert!(!error, "{value}");
+    assert_eq!(value["bytes"], 8);
+    assert_eq!(std::fs::read(value["path"].as_str().unwrap()).unwrap(), b"%PDF-1.4");
+    assert_eq!(cdp.calls("Page.printToPDF")[0].0["paperWidth"], 8.5);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A request that finished while its extra info was still due is reported as finished when the tab closes.
+#[tokio::test]
+async fn a_finished_request_stays_finished_when_the_tab_closes_during_its_grace() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    let network = tool("network");
+    assert!(!call(&ctx, network.as_ref(), json!({ "action": "start", "bodies": false })).await.0);
+    cdp.emit(
+        "Network.requestWillBeSent",
+        json!({ "requestId": "1", "type": "Fetch", "request": { "url": "http://a/api", "method": "GET", "headers": {} } }),
+        None,
+    );
+    let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+    cdp.emit("Network.responseReceived", json!({ "requestId": "1", "hasExtraInfo": true, "response": api }), None);
+    cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+    settle().await;
+    cdp.close();
+    settle().await;
+    let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+    assert!(!error, "{stopped}");
+    assert!(stopped["endedBecause"].is_string(), "{stopped}");
+    let exchange = &stopped["exchanges"][0];
+    assert_eq!(exchange["response"]["status"], json!(200), "{stopped}");
+    assert!(exchange.get("failure").is_none(), "{stopped}");
+}
+
+/// Starting console capture during a network capture keeps new child targets paused until Network is enabled in them.
+#[tokio::test]
+async fn console_start_keeps_the_network_capture_pause_on_new_targets() {
+    let cdp = FakeCdp::new();
+    let ctx = context(cdp.clone(), vec![]);
+    assert!(!call(&ctx, tool("network").as_ref(), json!({ "action": "start" })).await.0);
+    assert!(!call(&ctx, tool("console").as_ref(), json!({ "action": "start" })).await.0);
+    let auto_attach = cdp.calls("Target.setAutoAttach");
+    let (last, _) = auto_attach.iter().rfind(|(_, session)| session.is_none()).unwrap();
+    assert_eq!(last["waitForDebuggerOnStart"], json!(true), "{auto_attach:?}");
+}

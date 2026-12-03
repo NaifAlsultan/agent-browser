@@ -84,6 +84,7 @@ struct Output {
     error: bool,
     text: String,
     images: Vec<String>,
+    structured: Value,
 }
 
 impl Server {
@@ -153,7 +154,7 @@ impl Server {
                 _ => {}
             }
         }
-        Output { error: result["isError"] == true, text: text.join("\n"), images }
+        Output { error: result["isError"] == true, text: text.join("\n"), images, structured: result["structuredContent"].clone() }
     }
 
     async fn ok(&self, name: &str, args: Value, session: &str) -> String {
@@ -215,7 +216,7 @@ async fn lists_the_tools_and_instructions() {
     let Some(_serial) = serial().await else { return };
     let server = Server::start(&[]).await;
     let init = server.request("initialize", json!({ "protocolVersion": "2025-06-18", "clientInfo": { "name": "claude-code" } })).await;
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("compose these tools in one script"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("In code mode, run navigate, snapshot, act and snapshot in one script"));
     let list = server.request("tools/list", json!({})).await;
     let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -234,6 +235,7 @@ async fn lists_the_tools_and_instructions() {
             "eval",
             "wait_for",
             "dialog",
+            "upload",
             "screenshot",
             "tabs",
             "close"
@@ -473,6 +475,35 @@ async fn closes_idle_browsers() {
     assert!(server.profiles().is_empty(), "{:?}", server.profiles());
     assert!(server.log.lock().unwrap().contains("session.idle"));
     assert_eq!(server.json("tabs", json!({}), A).await["tabs"], json!([]));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn uploads_paths_and_inline_files_and_returns_structured_results() {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    let Some(_serial) = serial().await else { return };
+    let fixtures = fixtures().await;
+    let server = Server::start(&[]).await;
+    let opened = server.call("navigate", json!({ "url": format!("{}/upload.html", fixtures.url) }), A).await;
+    assert_eq!((opened.structured["tab"].as_i64(), opened.structured["title"].as_str()), (Some(1), Some("Upload")), "{}", opened.text);
+    let folder = server.tmp.join("uploads");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = folder.join("a.txt");
+    std::fs::write(&file, "from disk").unwrap();
+    let read = |id: &str| format!("Promise.all([...document.getElementById('{id}').files].map(async (f) => f.name + ':' + await f.text()))");
+    let uploaded = server.call("upload", json!({ "tab": 1, "selector": "label=Documents", "files": [file.display().to_string()] }), A).await;
+    assert_eq!(uploaded.structured["via"], "paths", "{}", uploaded.text);
+    let files = server.call("eval", json!({ "tab": 1, "expression": read("file") }), A).await;
+    assert_eq!(files.structured, json!({ "value": ["a.txt:from disk"] }), "{}", files.text);
+    let data = base64::engine::general_purpose::STANDARD.encode("inline bytes");
+    let inline = server.call("upload", json!({ "tab": 1, "selector": "text=Choose file", "files": [{ "name": "b.txt", "data": data }] }), A).await;
+    assert_eq!(inline.structured["via"], "copy", "{}", inline.text);
+    let files = server.call("eval", json!({ "tab": 1, "expression": read("hidden") }), A).await;
+    assert_eq!(files.structured["value"], json!(["b.txt:inline bytes"]), "{}", files.text);
+    let tabs = server.call("tabs", json!({}), A).await;
+    assert_eq!(tabs.structured["tabs"][0]["title"], "Upload", "{}", tabs.text);
     server.stop().await;
 }
 

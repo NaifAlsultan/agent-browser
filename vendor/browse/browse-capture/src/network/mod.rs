@@ -1,21 +1,22 @@
-//! A tab's network capture over the CDP Network domain (port of cli/src/network-capture.ts).
+//! Protocol-agnostic network capture over `CaptureDriver::network()`: filtering, redaction, body budgets, and
+//! HAR-style exchange assembly.
 
 mod model;
 
 pub use model::{CapturedEntry, finish};
 
-use std::sync::Weak;
-
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as SyncMutex};
+use std::sync::{Arc, Mutex as SyncMutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use base64::Engine;
-use browse_core::{Cdp, CdpEvent, TabId, TabState, Tool, ToolContext, ToolOutput, ToolSpec};
+use browse_core::{
+    BodyKind, NetworkEvent, NetworkOptions, RequestId, ResponseHead, Subscription, TabDriver, TabId, Tool, ToolContext,
+    ToolOutput, ToolSpec,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Semaphore, oneshot};
 
 use crate::redaction::Header;
 use crate::state::{BusyGuard, TaskGuard};
@@ -24,15 +25,11 @@ use model::{Budget, CapturedRequest, CapturedResponse, MAX_ENTRIES, body_can_fit
 
 const DEFAULT_MAX_DURATION_MS: i64 = 30 * 60_000;
 const MAX_FINALIZERS: usize = 4;
-/// How long an out-of-process iframe's own Network events get before its document is completed from what is known.
-const CHILD_DOCUMENT_GRACE: Duration = Duration::from_millis(1_000);
 
 #[derive(Default)]
 pub(crate) struct NetworkState {
     active: Option<Active>,
-    /// Why the last capture ended on its own, shown by status and by a stop that comes too late.
     ended: Option<String>,
-    /// What a capture whose tab went away had captured, returned by the next stop.
     ended_result: Option<Value>,
 }
 
@@ -41,34 +38,28 @@ struct Active {
     started_at: String,
     ends_at: String,
     shared: Arc<Shared>,
-    _events: TaskGuard,
+    stop_tx: Option<oneshot::Sender<()>>,
+    events_task: Option<tokio::task::JoinHandle<Option<Subscription<NetworkEvent>>>>,
     _expiry: TaskGuard,
     _busy: BusyGuard,
-    state: Arc<TabState>,
 }
 
-/// Shared with browse-page: it keeps the Network domain on while a capture runs, and capture leaves it on while
-/// offline emulation (which needs it) is active.
-const CAPTURE_KEY: &str = "browse.network.capture";
-const OFFLINE_KEY: &str = "browse.network.offline";
-
-async fn set_capture_flag(state: &TabState, on: bool) {
-    state.inner().lock().await.insert(CAPTURE_KEY.into(), Box::new(on));
+impl Active {
+    /// Stops reading events and hands back the subscription, still running: bodies are fetched before it is stopped,
+    /// since `Network.disable` discards them.
+    async fn stop_events(&mut self) -> Option<Subscription<NetworkEvent>> {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let task = self.events_task.take()?;
+        tokio::time::timeout(Duration::from_secs(2), task).await.ok()?.ok()?
+    }
 }
 
 impl Drop for Active {
-    /// However the capture ends, turn the Network domain back off unless offline emulation still needs it.
     fn drop(&mut self) {
-        let cdp = self.shared.cdp.clone();
-        let state = self.state.clone();
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
-                set_capture_flag(&state, false).await;
-                let offline = state.inner().lock().await.get(OFFLINE_KEY).and_then(|v| v.downcast_ref::<bool>()).copied().unwrap_or(false);
-                if !offline {
-                    let _ = cdp.send("Network.disable", json!({}), None).await;
-                }
-            });
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
         }
     }
 }
@@ -82,25 +73,16 @@ struct Filters {
 }
 
 struct Shared {
-    cdp: Arc<dyn Cdp>,
+    driver: Arc<dyn TabDriver>,
     filters: Filters,
     inner: SyncMutex<Inner>,
     finalizers: Semaphore,
     in_flight: tokio::sync::watch::Sender<usize>,
 }
 
-/// A request's CDP session and requestId. Chrome reports some requests across sessions (an out-of-process iframe's
-/// document is requested on the parent's session and loaded on the iframe's), so lookups fall back to the requestId.
-type Key = (Option<String>, String);
-
 #[derive(Default)]
 struct Inner {
-    pending: HashMap<Key, Pending>,
-    /// By requestId.
-    request_extra: HashMap<String, Vec<Header>>,
-    response_extra: HashMap<String, ExtraResponse>,
-    /// Out-of-process iframes and workers attached to the tab: target id → session.
-    children: HashMap<String, String>,
+    pending: HashMap<RequestId, Pending>,
     entries: Vec<CapturedEntry>,
     next_id: usize,
     budget: Budget,
@@ -109,58 +91,11 @@ struct Inner {
     stopping: bool,
 }
 
-impl Inner {
-    fn pending_key(&self, key: &Key) -> Option<Key> {
-        if self.pending.contains_key(key) {
-            return Some(key.clone());
-        }
-        self.pending.keys().find(|other| other.1 == key.1).cloned()
-    }
-
-    fn take_pending(&mut self, key: &Key) -> Option<Pending> {
-        let key = self.pending_key(key)?;
-        self.pending.remove(&key)
-    }
-
-    /// A document request that was handed to an out-of-process iframe. Through chrome.debugger the iframe's session
-    /// attaches without waiting for the debugger, so its response and loadingFinished can come before its Network
-    /// domain is on and never arrive. Its status is known from the raw response headers (ExtraInfo) or a
-    /// responseReceived, and the attached iframe means the document was committed.
-    fn committed_in_child(&self, pending: &Pending) -> bool {
-        pending.resource_type == "Document" && pending.frame_id.as_ref().is_some_and(|frame| self.children.contains_key(frame))
-    }
-
-    /// Fills in a missing response from ExtraInfo; true when the request now has one.
-    fn known_response(&self, pending: &mut Pending) -> bool {
-        if pending.response.is_none()
-            && let Some(extra) = self.response_extra.get(&pending.request_id)
-            && let Some(status) = extra.status
-        {
-            pending.response = Some(ResponseInfo {
-                status,
-                status_text: String::new(),
-                headers: extra.headers.clone(),
-                mime_type: model::content_type(&extra.headers).map(|mime| mime.split(';').next().unwrap_or("").trim().to_string()),
-            });
-        }
-        pending.response.is_some()
-    }
-}
-
-/// Raw response headers and status from Network.responseReceivedExtraInfo.
-struct ExtraResponse {
-    headers: Vec<Header>,
-    status: Option<i64>,
-}
-
 struct Pending {
     id: String,
     started: Instant,
     started_date_time: String,
-    session: Option<String>,
-    /// The session the response arrived on; its Network domain holds the body.
-    body_session: Option<String>,
-    request_id: String,
+    request_id: RequestId,
     method: String,
     url: String,
     headers: Vec<Header>,
@@ -169,11 +104,9 @@ struct Pending {
     has_post_data: bool,
     redirected_from: Option<String>,
     response: Option<ResponseInfo>,
+    committed: bool,
     failure: Option<String>,
-    /// Decoded body bytes reported by Network.dataReceived.
     data_length: usize,
-    /// The frame that made the request (for an iframe's document, the iframe; an out-of-process iframe's target id).
-    frame_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -211,23 +144,16 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-fn headers_from(value: Option<&Value>) -> Vec<Header> {
-    value
-        .and_then(Value::as_object)
-        .map(|map| {
-            map.iter()
-                .map(|(name, value)| Header { name: name.clone(), value: value.as_str().map_or_else(|| value.to_string(), str::to_string) })
-                .collect()
-        })
-        .unwrap_or_default()
+fn to_headers(pairs: Vec<(String, String)>) -> Vec<Header> {
+    pairs.into_iter().map(|(name, value)| Header { name, value }).collect()
 }
 
-fn response_info(value: &Value) -> ResponseInfo {
+fn to_response_info(head: ResponseHead) -> ResponseInfo {
     ResponseInfo {
-        status: value.get("status").and_then(Value::as_i64).unwrap_or(0),
-        status_text: value.get("statusText").and_then(Value::as_str).unwrap_or("").to_string(),
-        headers: headers_from(value.get("headers")),
-        mime_type: value.get("mimeType").and_then(Value::as_str).filter(|mime| !mime.is_empty()).map(str::to_string),
+        status: head.status,
+        status_text: head.status_text,
+        headers: to_headers(head.headers),
+        mime_type: head.mime_type,
     }
 }
 
@@ -277,33 +203,14 @@ impl Shared {
             && (self.filters.methods.is_empty() || self.filters.methods.iter().any(|m| m.eq_ignore_ascii_case(method)))
     }
 
-    fn handle(self: &Arc<Self>, event: CdpEvent) {
-        let params = &event.params;
-        let request_id = params.get("requestId").and_then(Value::as_str).unwrap_or("").to_string();
-        let key: Key = (event.session_id.clone(), request_id.clone());
+    fn handle(self: &Arc<Self>, event: NetworkEvent) {
         let mut inner = self.inner.lock().unwrap();
         if inner.stopping {
             return;
         }
-        match event.method.as_str() {
-            "Network.requestWillBeSent" => {
-                let mut redirected_from = None;
-                if let Some(redirect) = params.get("redirectResponse")
-                    && let Some(mut previous) = inner.take_pending(&key)
-                {
-                    previous.response = Some(response_info(redirect));
-                    redirected_from = Some(previous.url.clone());
-                    drop(inner);
-                    self.finalize(previous);
-                    inner = self.inner.lock().unwrap();
-                }
-                let request = params.get("request").cloned().unwrap_or(Value::Null);
-                let url = request.get("url").and_then(Value::as_str).unwrap_or("").to_string();
-                let method = request.get("method").and_then(Value::as_str).unwrap_or("GET").to_string();
-                let resource_type = params.get("type").and_then(Value::as_str).unwrap_or("Other").to_string();
-                if !self.matches(&url, &resource_type, &method) {
-                    inner.request_extra.remove(&request_id);
-                    inner.response_extra.remove(&request_id);
+        match event {
+            NetworkEvent::Request(req) => {
+                if !self.matches(&req.url, &req.resource_type, &req.method) {
                     return;
                 }
                 if inner.entries.len() + inner.pending.len() >= MAX_ENTRIES {
@@ -316,128 +223,64 @@ impl Shared {
                     id,
                     started: Instant::now(),
                     started_date_time: crate::now_iso(),
-                    session: event.session_id.clone(),
-                    body_session: event.session_id.clone(),
-                    request_id,
-                    url,
-                    method,
-                    headers: headers_from(request.get("headers")),
-                    resource_type,
-                    post_data: request.get("postData").and_then(Value::as_str).map(str::to_string),
-                    has_post_data: request.get("hasPostData").and_then(Value::as_bool).unwrap_or(false),
-                    redirected_from,
+                    request_id: req.id.clone(),
+                    url: req.url,
+                    method: req.method,
+                    headers: to_headers(req.headers),
+                    resource_type: req.resource_type,
+                    post_data: req.post_data,
+                    has_post_data: req.has_body,
+                    redirected_from: req.redirect_of,
                     response: None,
+                    committed: false,
                     failure: None,
                     data_length: 0,
-                    frame_id: params.get("frameId").and_then(Value::as_str).map(str::to_string),
                 };
-                inner.pending.insert(key, pending);
+                inner.pending.insert(req.id, pending);
             }
-            "Network.requestWillBeSentExtraInfo" => {
-                if inner.request_extra.len() > 4 * MAX_ENTRIES {
-                    inner.request_extra.clear();
-                }
-                inner.request_extra.insert(request_id, headers_from(params.get("headers")));
-            }
-            "Network.responseReceivedExtraInfo" => {
-                if inner.response_extra.len() > 4 * MAX_ENTRIES {
-                    inner.response_extra.clear();
-                }
-                let extra = ExtraResponse {
-                    headers: headers_from(params.get("headers")),
-                    status: params.get("statusCode").and_then(Value::as_i64),
-                };
-                inner.response_extra.insert(request_id, extra);
-            }
-            "Network.responseReceived" => {
-                if let Some(found) = inner.pending_key(&key)
-                    && let Some(pending) = inner.pending.get_mut(&found)
-                {
-                    pending.response = params.get("response").map(response_info);
-                    pending.body_session = event.session_id.clone();
+            NetworkEvent::Response { id, head, committed } => {
+                if let Some(pending) = inner.pending.get_mut(&id) {
+                    pending.response = Some(to_response_info(head));
+                    pending.committed |= committed;
                 }
             }
-            "Network.dataReceived" => {
-                if let Some(found) = inner.pending_key(&key)
-                    && let Some(pending) = inner.pending.get_mut(&found)
-                {
-                    pending.data_length += params.get("dataLength").and_then(Value::as_u64).unwrap_or(0) as usize;
-                }
-            }
-            "Network.loadingFinished" => {
-                if let Some(mut pending) = inner.take_pending(&key) {
-                    pending.body_session = event.session_id.clone();
-                    drop(inner);
-                    self.finalize(pending);
-                }
-            }
-            "Network.loadingFailed" => {
-                if let Some(mut pending) = inner.take_pending(&key) {
-                    let text = params.get("errorText").and_then(Value::as_str).filter(|text| !text.is_empty());
-                    pending.failure = Some(text.unwrap_or("Request failed").to_string());
-                    drop(inner);
-                    self.finalize(pending);
-                }
-            }
-            "Target.attachedToTarget" => {
-                // Out-of-process iframes and workers have their own Network domain.
-                if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
-                    let session = session.to_string();
-                    let target = params.pointer("/targetInfo/targetId").and_then(Value::as_str).map(str::to_string);
-                    if let Some(target) = &target {
-                        inner.children.insert(target.clone(), session.clone());
+            NetworkEvent::Finished {
+                id,
+                body_size,
+                request_headers,
+                response_headers,
+            } => {
+                if let Some(mut pending) = inner.pending.remove(&id) {
+                    pending.data_length = body_size;
+                    if let Some(headers) = request_headers {
+                        pending.headers = to_headers(headers);
+                    }
+                    if let Some(headers) = response_headers
+                        && let Some(resp) = pending.response.as_mut()
+                    {
+                        resp.headers = to_headers(headers);
                     }
                     drop(inner);
-                    let shared = self.clone();
-                    tokio::spawn(async move {
-                        let _ = shared.cdp.send("Network.enable", network_enable_params(), Some(&session)).await;
-                        // Give the iframe's own events a moment, then complete its document from what is known.
-                        tokio::time::sleep(CHILD_DOCUMENT_GRACE).await;
-                        if let Some(target) = target {
-                            shared.complete_child_documents(&target);
-                        }
-                    });
+                    self.finalize(pending);
                 }
             }
-            "Target.detachedFromTarget" => {
-                if let Some(session) = params.get("sessionId").and_then(Value::as_str) {
-                    inner.children.retain(|_, child| child != session);
+            NetworkEvent::Failed { id, error, request_headers } => {
+                if let Some(mut pending) = inner.pending.remove(&id) {
+                    pending.failure = Some(error);
+                    if let Some(headers) = request_headers {
+                        pending.headers = to_headers(headers);
+                    }
+                    drop(inner);
+                    self.finalize(pending);
                 }
             }
-            _ => {}
+            NetworkEvent::Lagged(missed) => {
+                inner.missed_event_count += missed;
+            }
+            NetworkEvent::Closed(_) => {}
         }
     }
 
-    /// Completes document requests committed in the out-of-process iframe `target` whose response is known.
-    fn complete_child_documents(self: &Arc<Self>, target: &str) {
-        let ready: Vec<Pending> = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.stopping {
-                return;
-            }
-            let keys: Vec<Key> = inner
-                .pending
-                .iter()
-                .filter(|(_, pending)| pending.resource_type == "Document" && pending.frame_id.as_deref() == Some(target))
-                .map(|(key, _)| key.clone())
-                .collect();
-            let mut ready = Vec::new();
-            for key in keys {
-                let Some(mut pending) = inner.pending.remove(&key) else { continue };
-                if inner.known_response(&mut pending) {
-                    ready.push(pending);
-                } else {
-                    inner.pending.insert(key, pending);
-                }
-            }
-            ready
-        };
-        for pending in ready {
-            self.finalize(pending);
-        }
-    }
-
-    /// Fetches the exchange's headers and bodies and records it, at most `MAX_FINALIZERS` at a time.
     fn finalize(self: &Arc<Self>, pending: Pending) {
         let shared = self.clone();
         shared.in_flight.send_modify(|count| *count += 1);
@@ -451,22 +294,25 @@ impl Shared {
     }
 
     async fn build_entry(&self, pending: Pending) -> CapturedEntry {
-        let (request_headers, response_headers) = {
-            let mut inner = self.inner.lock().unwrap();
-            (
-                inner.request_extra.remove(&pending.request_id),
-                inner.response_extra.remove(&pending.request_id).map(|extra| extra.headers),
-            )
+        let request_body = if self.filters.bodies {
+            self.request_body(&pending, &pending.headers).await
+        } else {
+            None
         };
-        // ExtraInfo headers are the raw ones on the wire, cookies included; prefer them.
-        let request_headers = request_headers.filter(|headers| !headers.is_empty()).unwrap_or(pending.headers.clone());
-        let request_body = if self.filters.bodies { self.request_body(&pending, &request_headers).await } else { None };
         let response = match &pending.response {
             None => None,
             Some(info) => {
-                let headers = response_headers.filter(|headers| !headers.is_empty()).unwrap_or(info.headers.clone());
-                let body = if self.filters.bodies { self.response_body(&pending, info, &headers).await } else { None };
-                Some(CapturedResponse { status: info.status, status_text: info.status_text.clone(), headers, body })
+                let body = if self.filters.bodies {
+                    self.response_body(&pending, info, &info.headers).await
+                } else {
+                    None
+                };
+                Some(CapturedResponse {
+                    status: info.status,
+                    status_text: info.status_text.clone(),
+                    headers: info.headers.clone(),
+                    body,
+                })
             }
         };
         CapturedEntry {
@@ -476,7 +322,7 @@ impl Shared {
             request: CapturedRequest {
                 method: pending.method,
                 url: pending.url,
-                headers: request_headers,
+                headers: pending.headers,
                 resource_type: pending.resource_type,
                 body: request_body,
                 redirected_from: pending.redirected_from,
@@ -486,8 +332,6 @@ impl Shared {
         }
     }
 
-    /// The request body: returned as text when it's a kind redaction can check, else only described. Bodies that
-    /// won't be returned are never fetched.
     async fn request_body(&self, pending: &Pending, headers: &[Header]) -> Option<model::CapturedBody> {
         let mime = content_type(headers);
         let declared = model::declared_body_size(headers);
@@ -498,28 +342,28 @@ impl Shared {
         if !is_returnable_mime_type(mime.as_deref()) {
             return Some(self.inner.lock().unwrap().budget.omitted(mime.as_deref(), size, model::NOT_RETURNED, false));
         }
-        let text = match &pending.post_data {
-            Some(text) => Some(text.clone()),
+        let bytes = match &pending.post_data {
+            Some(text) => Some(text.as_bytes().to_vec()),
             None => {
                 let limit = self.inner.lock().unwrap().budget.remaining();
                 if let Err((reason, truncated)) = body_can_fit(headers, size, limit) {
                     return Some(self.inner.lock().unwrap().budget.omitted(mime.as_deref(), size, reason, truncated));
                 }
-                self.cdp
-                    .send("Network.getRequestPostData", json!({ "requestId": pending.request_id }), pending.session.as_deref())
+                self.driver
+                    .capture()
+                    .body(&pending.request_id, BodyKind::Request)
                     .await
                     .ok()
-                    .and_then(|value| value.get("postData").and_then(Value::as_str).map(str::to_string))
+                    .flatten()
             }
         };
         let mut inner = self.inner.lock().unwrap();
-        Some(match text {
-            Some(text) => inner.budget.capture(text.as_bytes(), mime.as_deref()),
+        Some(match bytes {
+            Some(bytes) => inner.budget.capture(&bytes, mime.as_deref()),
             None => inner.budget.omitted(mime.as_deref(), size, model::UNAVAILABLE, true),
         })
     }
 
-    /// The response body, under the same rules as `request_body`.
     async fn response_body(&self, pending: &Pending, info: &ResponseInfo, headers: &[Header]) -> Option<model::CapturedBody> {
         let redirect = (300..400).contains(&info.status) && model::header(headers, "location").is_some();
         if redirect || pending.failure.is_some() || matches!(info.status, 101 | 204 | 205 | 304) {
@@ -539,20 +383,10 @@ impl Shared {
         }
         let fetched = tokio::time::timeout(
             Duration::from_secs(2),
-            self.cdp.send("Network.getResponseBody", json!({ "requestId": pending.request_id }), pending.body_session.as_deref()),
+            self.driver.capture().body(&pending.request_id, BodyKind::Response),
         )
         .await;
-        let bytes = match fetched {
-            Ok(Ok(value)) => {
-                let body = value.get("body").and_then(Value::as_str).unwrap_or("");
-                if value.get("base64Encoded").and_then(Value::as_bool).unwrap_or(false) {
-                    base64::engine::general_purpose::STANDARD.decode(body).ok()
-                } else {
-                    Some(body.as_bytes().to_vec())
-                }
-            }
-            _ => None,
-        };
+        let bytes = fetched.ok().and_then(Result::ok).flatten();
         let mut inner = self.inner.lock().unwrap();
         match bytes {
             Some(bytes) if bytes.is_empty() => None,
@@ -561,7 +395,6 @@ impl Shared {
         }
     }
 
-    /// Ends the capture: open requests become failures, finalizers get up to 5 s, then everything is returned.
     async fn drain(self: &Arc<Self>, reason: &str) -> Vec<CapturedEntry> {
         let leftovers: Vec<Pending> = {
             let mut inner = self.inner.lock().unwrap();
@@ -569,13 +402,7 @@ impl Shared {
             pending
                 .into_iter()
                 .map(|mut pending| {
-                    let child = inner.committed_in_child(&pending);
-                    if !(child && inner.known_response(&mut pending)) {
-                        let reason = if child {
-                            "the iframe loaded its document in its own process before its response could be captured"
-                        } else {
-                            reason
-                        };
+                    if !(pending.committed && pending.response.is_some()) {
                         pending.failure.get_or_insert_with(|| reason.to_string());
                         pending.response = None;
                     }
@@ -602,9 +429,17 @@ impl Shared {
     }
 }
 
-fn network_enable_params() -> Value {
-    // Request bodies up to 64 KiB arrive with the event; larger ones are fetched with Network.getRequestPostData.
-    json!({ "maxPostDataSize": 65_536 })
+/// Takes the events a driver reported for its held hops, dropping Requests (they began after stop). No timer: the
+/// driver's flush is synchronous and everything it reports is queued by the time it returns.
+fn drain_after_flush(shared: &Arc<Shared>, sub: &mut Subscription<NetworkEvent>) {
+    sub.flush();
+    while let Some(event) = sub.try_recv() {
+        match event {
+            NetworkEvent::Request(_) => {}
+            NetworkEvent::Closed(_) => break,
+            event => shared.handle(event),
+        }
+    }
 }
 
 async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
@@ -626,17 +461,15 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
         bodies: arg_bool(args, "bodies")?.unwrap_or(true),
     };
     let max_duration = arg_int(args, "maxDurationMs", 1_000, 24 * 60 * 60_000)?.unwrap_or(DEFAULT_MAX_DURATION_MS);
-    let tab_state = ctx.state(tab).await?;
     let capture = state::get(ctx, tab).await?;
     let mut network = capture.network.lock().await;
     if network.active.is_some() {
         bail_user!("network capture is already active in tab {tab}; stop or cancel it first");
     }
-    let cdp = ctx.browser.cdp(tab).await?;
-    let mut events = cdp.events();
-    cdp.send("Network.enable", network_enable_params(), None).await?;
+    let driver = ctx.browser.tab_driver(tab).await?;
+    let mut sub = driver.capture().network(NetworkOptions { bodies: filters.bodies }).await?;
     let shared = Arc::new(Shared {
-        cdp: cdp.clone(),
+        driver,
         filters,
         inner: SyncMutex::new(Inner::default()),
         finalizers: Semaphore::new(MAX_FINALIZERS),
@@ -644,30 +477,24 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     });
     let listener = shared.clone();
     let weak = Arc::downgrade(&capture);
-    let task = tokio::spawn(async move {
+    let (stop_tx, mut stopped) = oneshot::channel::<()>();
+    let events_task = tokio::spawn(async move {
         let reason = loop {
-            match events.recv().await {
-                Ok(event) => {
-                    if event.session_id.is_none() {
-                        match event.method.as_str() {
-                            "Inspector.detached" => {
-                                let reason = event.params.get("reason").and_then(Value::as_str).unwrap_or("detached");
-                                break format!("its tab went away ({reason})");
-                            }
-                            "Inspector.targetCrashed" | "Target.targetCrashed" => break "its tab crashed".to_string(),
-                            _ => {}
-                        }
-                    }
-                    listener.handle(event)
+            tokio::select! {
+                _ = &mut stopped => {
+                    drain_after_flush(&listener, &mut sub);
+                    return Some(sub);
                 }
-                Err(broadcast::error::RecvError::Lagged(missed)) => listener.inner.lock().unwrap().missed_event_count += missed,
-                Err(broadcast::error::RecvError::Closed) => break "its tab closed or browse was detached from it".to_string(),
+                event = sub.recv() => match event {
+                    Some(NetworkEvent::Closed(reason)) => break reason.to_string(),
+                    Some(event) => listener.handle(event),
+                    None => break "its tab closed or browse was detached from it".to_string(),
+                }
             }
         };
         end_with_tab(weak, listener, reason).await;
+        None
     });
-    // Existing out-of-process iframes are announced again (Target.attachedToTarget), so their Network domain is on too.
-    let _ = cdp.send("Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true }), None).await;
     let weak = Arc::downgrade(&capture);
     let expiry = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(max_duration as u64)).await;
@@ -682,24 +509,23 @@ async fn start(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             ));
         }
     });
-    let ends_at = crate::iso_time(std::time::SystemTime::now() + Duration::from_millis(max_duration as u64));
+    let now = browse_core::time::now_ms();
+    let ends_at = browse_core::time::iso(now.saturating_add(max_duration as u64));
     network.ended = None;
     network.ended_result = None;
     network.active = Some(Active {
         tab,
-        started_at: crate::now_iso(),
+        started_at: browse_core::time::iso(now),
         ends_at,
         shared,
-        _events: TaskGuard::new(task.abort_handle()),
+        stop_tx: Some(stop_tx),
+        events_task: Some(events_task),
         _expiry: TaskGuard::new(expiry.abort_handle()),
         _busy: BusyGuard::new(ctx, tab, "network"),
-        state: tab_state.clone(),
     });
-    set_capture_flag(&tab_state, true).await;
     json_output(&status_of(&network))
 }
 
-/// Ends a capture whose tab went away, keeping what it captured for the next stop.
 async fn end_with_tab(weak: Weak<state::CaptureState>, shared: Arc<Shared>, reason: String) {
     let Some(capture) = weak.upgrade() else { return };
     let mut network = capture.network.lock().await;
@@ -707,8 +533,8 @@ async fn end_with_tab(weak: Weak<state::CaptureState>, shared: Arc<Shared>, reas
         return;
     }
     let Some(mut active) = network.active.take() else { return };
-    // This task is the events task: let it finish instead of aborting itself.
-    active._events.disarm();
+    active.stop_tx.take();
+    active.events_task.take();
     let entries = active.shared.drain(&format!("the capture ended before the request completed: {reason}")).await;
     let mut result = stop_result(&active, &entries);
     result["endedBecause"] = json!(reason);
@@ -741,7 +567,7 @@ fn stop_result(active: &Active, entries: &[CapturedEntry]) -> Value {
 async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
     let capture = state::get(ctx, target_tab(args)?).await?;
     let mut network = capture.network.lock().await;
-    let Some(active) = network.active.take() else {
+    let Some(mut active) = network.active.take() else {
         if let Some(result) = network.ended_result.take() {
             network.ended = None;
             return json_output(&result);
@@ -751,9 +577,11 @@ async fn stop(ctx: &ToolContext, args: &Value) -> anyhow::Result<ToolOutput> {
             None => bail_user!("network capture is not active in this tab"),
         }
     };
-    let mut active = active;
-    active._events.abort();
+    let sub = active.stop_events().await;
     let entries = active.shared.drain("the capture stopped before the request completed").await;
+    if let Some(sub) = sub {
+        sub.stop().await;
+    }
     json_output(&stop_result(&active, &entries))
 }
 
@@ -782,7 +610,7 @@ impl Tool for NetworkTool {
                     "action": { "type": "string", "enum": ["start", "status", "stop", "cancel"] },
                     "tab": tab_schema(),
                     "urlFilter": { "type": "string", "description": "start: capture only URLs containing this text." },
-                    "resourceTypes": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these CDP resource types, e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
+                    "resourceTypes": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these resource types, e.g. [\"XHR\", \"Fetch\", \"Document\"]." },
                     "methods": { "type": "array", "items": { "type": "string" }, "description": "start: capture only these HTTP methods, e.g. [\"POST\"]." },
                     "bodies": { "type": "boolean", "description": "start: capture request and response bodies (default true)." },
                     "maxDurationMs": { "type": "integer", "minimum": 1000, "maximum": 86_400_000, "description": "start: end and discard the capture after this long (default 1800000)." }
@@ -790,6 +618,7 @@ impl Tool for NetworkTool {
                 "required": ["tab", "action"],
                 "additionalProperties": false
             }),
+            output_schema: Some(browse_core::output_schema(serde_json::json!({ "tab": { "type": "integer" }, "active": { "type": "boolean" }, "entryCount": { "type": "integer" }, "responseCount": { "type": "integer" }, "failureCount": { "type": "integer" }, "exchanges": { "type": "array", "description": "The captured requests and responses, on stop" }, "cancelled": { "type": "boolean" } }), &[])),
         }
     }
 
@@ -816,5 +645,155 @@ impl Tool for NetworkTool {
             .await,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{FakeCdp, call, context, settle};
+
+    fn network_tool() -> std::sync::Arc<dyn browse_core::Tool> {
+        crate::tools().into_iter().find(|tool| tool.spec().name == "network").unwrap()
+    }
+
+    fn sent(cdp: &FakeCdp, request_id: &str, url: &str) {
+        cdp.emit(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": request_id, "type": "Fetch",
+                "request": { "url": url, "method": "GET", "headers": {} }
+            }),
+            None,
+        );
+    }
+
+    /// A stop while a driver holds a failed hop reports its real error immediately, with whatever headers it has.
+    #[tokio::test]
+    async fn stop_flushes_a_parked_failure() {
+        let cdp = FakeCdp::new();
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        sent(&cdp, "1", "http://a/api/slow");
+        cdp.emit("Network.loadingFailed", json!({ "requestId": "1", "errorText": "net::ERR_ABORTED" }), None);
+        settle().await;
+        let started = std::time::Instant::now();
+        let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!error, "{stopped}");
+        assert!(started.elapsed() < Duration::from_millis(100), "stop waited {}", started.elapsed().as_millis());
+        assert_eq!(stopped["exchanges"][0]["failure"], json!("net::ERR_ABORTED"), "{stopped}");
+    }
+
+    /// An unfinished request must not make stop wait for the driver's extra-info grace.
+    #[tokio::test]
+    async fn stop_with_a_never_finishing_request_is_prompt() {
+        let cdp = FakeCdp::new();
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        sent(&cdp, "1", "http://a/hang");
+        settle().await;
+        let started = std::time::Instant::now();
+        let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!error, "{stopped}");
+        assert!(started.elapsed() < Duration::from_millis(100), "stop waited {}", started.elapsed().as_millis());
+        assert_eq!(stopped["exchanges"][0]["request"]["url"], json!("http://a/hang"), "{stopped}");
+    }
+
+    /// Bodies still being fetched when stop arrives are fetched before `Network.disable`, which discards them.
+    #[tokio::test]
+    async fn stop_fetches_queued_bodies_before_disabling_network() {
+        let cdp = FakeCdp::new();
+        cdp.reply("Network.getResponseBody", json!({ "body": "{\"ok\":true}", "base64Encoded": false }));
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        let shared = state::get(&ctx, 1).await.unwrap().network.lock().await.active.as_ref().unwrap().shared.clone();
+        let busy = shared.finalizers.acquire_many(MAX_FINALIZERS as u32).await.unwrap();
+        sent(&cdp, "1", "http://a/api");
+        let api = json!({ "status": 200, "statusText": "OK", "headers": { "content-type": "application/json" } });
+        cdp.emit("Network.responseReceived", json!({ "requestId": "1", "response": api }), None);
+        cdp.emit("Network.loadingFinished", json!({ "requestId": "1" }), None);
+        settle().await;
+        let stopping = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { call(&ctx, network_tool().as_ref(), json!({ "action": "stop" })).await }
+        });
+        settle().await;
+        drop(busy);
+        let (error, stopped) = stopping.await.unwrap();
+        assert!(!error, "{stopped}");
+        assert_eq!(stopped["exchanges"][0]["response"]["body"]["text"], json!("{\"ok\":true}"), "{stopped}");
+        let sent = cdp.sent.lock().unwrap();
+        let position = |method: &str| sent.iter().position(|(m, _, _)| m == method).unwrap();
+        assert!(position("Network.getResponseBody") < position("Network.disable"), "{:?}", *sent);
+    }
+
+    /// A request that starts after the stop must not be part of the result.
+    #[tokio::test]
+    async fn stop_drops_a_request_delivered_by_flush() {
+        let ctx = context(FakeCdp::new(), vec![]);
+        let driver = ctx.browser.tab_driver(1).await.unwrap();
+        let shared = Arc::new(Shared {
+            driver,
+            filters: Filters { url: None, resource_types: Vec::new(), methods: Vec::new(), bodies: false },
+            inner: SyncMutex::new(Inner::default()),
+            finalizers: Semaphore::new(MAX_FINALIZERS),
+            in_flight: tokio::sync::watch::channel(0).0,
+        });
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut sub = Subscription::new(rx, None, None).with_flush(move || {
+            let _ = tx.send(NetworkEvent::Request(browse_core::NetworkRequest {
+                id: RequestId::from("late"),
+                redirect_of: None,
+                frame: None,
+                url: "http://a/late".into(),
+                method: "GET".into(),
+                headers: Vec::new(),
+                resource_type: "Fetch".into(),
+                post_data: None,
+                has_body: false,
+            }));
+            let _ = tx.send(NetworkEvent::Lagged(1));
+        });
+        drain_after_flush(&shared, &mut sub);
+        let inner = shared.inner.lock().unwrap();
+        assert_eq!(inner.missed_event_count, 1, "the flush ran");
+        assert!(inner.pending.is_empty());
+        assert!(inner.entries.is_empty());
+    }
+
+    /// A parked redirect reports its 302 even though stop arrives before its trailing finish.
+    #[tokio::test]
+    async fn stop_keeps_a_parked_redirect_response() {
+        let cdp = FakeCdp::new();
+        let ctx = context(cdp.clone(), vec![]);
+        let network = network_tool();
+        assert!(!call(&ctx, network.as_ref(), json!({ "action": "start" })).await.0);
+        sent(&cdp, "1", "http://a/hop");
+        cdp.emit(
+            "Network.requestWillBeSent",
+            json!({
+                "requestId": "1", "type": "Fetch", "redirectHasExtraInfo": true,
+                "redirectResponse": {
+                    "status": 302, "statusText": "Found",
+                    "headers": { "Location": "/landed", "Content-Type": "text/plain" }
+                },
+                "request": { "url": "http://a/landed", "method": "GET", "headers": {} }
+            }),
+            None,
+        );
+        settle().await;
+        let (error, stopped) = call(&ctx, network.as_ref(), json!({ "action": "stop" })).await;
+        assert!(!error, "{stopped}");
+        let hop = stopped["exchanges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|exchange| exchange["request"]["url"] == "http://a/hop")
+            .expect("the redirect hop");
+        assert_eq!(hop["response"]["status"], json!(302), "{stopped}");
+        assert!(hop.get("failure").is_none(), "{stopped}");
     }
 }

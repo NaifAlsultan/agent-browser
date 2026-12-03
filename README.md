@@ -6,8 +6,8 @@ built to be hard for sites to tell apart from a person's.
 - **Invisible.** Google Chrome runs on its own virtual display, never on your screen.
 - **Isolated.** Each agent session gets a fresh, temporary profile, deleted when the session ends.
 - **Hard to detect.** Real Chrome with human-like input and a realistic screen and GPU.
-- **Honest about bot checks.** Self-clearing challenges are waited out; CAPTCHAs and block pages are reported to the
-  agent, never solved.
+- **Handles bot checks.** Self-clearing challenges are waited out. Agents try CAPTCHAs themselves, and block pages are
+  reported to them.
 
 Linux only.
 
@@ -32,6 +32,7 @@ Measured with Chrome 157 and a GPU. Without a GPU, some of these pages flag the 
 | `eval` | Run JavaScript in the page |
 | `wait_for` | Wait for text, an element, a URL or a page load |
 | `dialog` | Answer an alert, confirm or prompt |
+| `upload` | Set a file input's files, from paths on disk or inline data |
 | `screenshot` | The viewport, the full page or an element |
 | `tabs` | List, open and close tabs |
 | `close` | Close the session's browser and delete its profile |

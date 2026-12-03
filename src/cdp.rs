@@ -8,7 +8,7 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use browse_core::{CdpError, CdpEvent};
+use browse_cdp::{CdpError, CdpEvent};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
