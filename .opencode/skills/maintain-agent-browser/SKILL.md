@@ -4,8 +4,8 @@ description: Use when maintaining agent-browser, including updating the vendored
 ---
 
 agent-browser builds on [browse](https://github.com/anomalyco/browse)'s Rust crates, but it's a different product.
-Most maintenance comes down to taking what upstream improves while keeping out what only fits browse's design. Read
-the design goals before you change anything.
+Stay as close to browse as possible, and differ only where agent-browser's design makes that necessary. Read the
+design goals before you change anything.
 
 ## Design goals
 
@@ -16,7 +16,8 @@ lend tabs.
 **agent-browser** gives agents a *fresh, throwaway, credential-free* browser that runs in the background, unattended,
 and is hard for sites to tell apart from a person's. Nobody watches it. It's mainly for OpenCode.
 
-Keep each of these. If a change seems to need breaking one, stop and ask the user. Don't decide it yourself.
+These are the user's decisions. Keep each of them, and don't add rules of your own. If a change seems to need
+breaking one, or a goal seems to block something useful, stop and ask the user. Don't decide it yourself.
 
 1. **One Chrome process per agent session**, keyed by the request's `_meta` session ID. Each gets a fresh temporary
    profile and home, deleted on `close`, after the idle timeout, or when the server exits.
@@ -31,22 +32,28 @@ Keep each of these. If a change seems to need breaking one, stop and ask the use
 4. **Stealth comes first.** We launch Chrome ourselves with no automation flags.
    - Keep `--disable-blink-features=AutomationControlled`: without it, the pipe makes `navigator.webdriver` true.
    - No `Runtime.enable` on any path an offered tool reaches, and no page-visible globals, bindings or `sourceURL`s.
-     browse-capture's `console.rs` sends `Runtime.enable`, which is one reason `console` isn't offered.
+     browse-cdp's `console.rs` sends `Runtime.enable`, which is one reason `console` isn't offered.
    - Human-like input is on by default.
    - Keep the GPU through ANGLE/EGL (SwiftShader only as a fallback) and a realistic screen.
    - Every new Chrome flag makes the browser look less like stock Chrome. Add one only when the detection gate says
      it costs nothing.
 5. **Nobody watches the browser.** There's no handoff, demonstrate or status. Self-clearing bot checks are waited out.
-   Interactive challenges and block pages are reported to the agent and never solved or retried.
+   As in browse, agents try solving a CAPTCHA first; if it doesn't clear, they use another source or tell the user
+   instead of handing it off. Block pages are reported and never retried.
 6. **The server runs no agent-written code.** There's no `execute`, no `browse-script` and no QuickJS/`rquickjs`. `eval`
    runs inside the page, in Chrome. Don't bring `execute` back unless the user asks.
 7. **One small tool surface, the same for every client:** the page tools (navigate, snapshot, click, fill, type,
-   press, select, hover, drag, scroll, eval, wait_for, dialog), `screenshot`, and our `tabs` and `close`.
-   - Not offered: upload, emulate, webmcp, screenshot_diff, network, console, recording, handoff, demonstrate, status,
+   press, select, hover, drag, scroll, eval, wait_for, dialog, upload), `screenshot`, and our `tabs` and `close`.
+   - Not offered: pdf, emulate, webmcp, screenshot_diff, network, console, recording, handoff, demonstrate, status,
      settings and execute. A call to one fails with a clear message that doesn't point at another removed tool
      (`NOT_OFFERED` in `src/tools.rs`).
    - No arguments that only mean something in browse's extension (tab groups, `allowedOrigins`, `readOnly`,
-     `keepVisible`, `browser`), and no file-path inputs or outputs. `file_roots` stays empty.
+     `keepVisible`, `keepOpen`, `browser`, `newWindow`, `windowOf`).
+   - `upload` takes inline files and paths anywhere on disk: an agent that can read a file could send it inline
+     anyway. `file_roots` is `/`, and a marked edit in `browse-core/src/files.rs` drops upstream's ownership checks
+     for that root. No tool writes files: screenshot's `path` and `pdf` are left out.
+   - Tools with an output schema return `structuredContent` (`structure` in `src/main.rs`, from browse's relay), so
+     code mode gets objects.
    - Downloads are denied in every session.
    - It's written for OpenCode's code mode, which composes the tools in one script. Clients without a code mode call
      them one at a time.
@@ -56,7 +63,7 @@ Keep each of these. If a change seems to need breaking one, stop and ask the use
    tools in the instructions, and put guidance about one argument in that argument's description.
 9. **Little configuration.** The `AGENT_BROWSER_*` variable names and the binary name stay stable for existing installs.
    Removed variables are ignored if set, never an error.
-10. **Out of scope:** CAPTCHA solving, proxies, persistent profiles or saved logins, visible windows, recording,
+10. **Out of scope:** proxies, persistent profiles or saved logins, visible windows, recording,
     non-Linux platforms.
 
 ### Workarounds need evidence
@@ -76,10 +83,12 @@ you do add one, prove it the same way and say so in your report.
 
 ## Layout
 
-- `vendor/browse/`: browse's `browse-core`, `browse-page` and `browse-capture`, pinned in `vendor/browse/README.md`.
+- `vendor/browse/`: browse's `browse-core`, `browse-cdp`, `browse-page` and `browse-capture`, pinned in
+  `vendor/browse/README.md`.
   Every local edit is marked `agent-browser:` (`//` in Rust and JS, `#` in TOML):
   `grep -rn "agent-browser:" vendor/browse`.
-- `src/`: our binary. `cdp.rs` (the pipe), `browser.rs` (implements `browse_core::Browser`), `chrome.rs`, `xvfb.rs`,
+- `src/`: our binary. `cdp.rs` (the pipe), `browser.rs` (implements `browse_core::Browser`, with a
+  `browse_cdp::CdpTabDriver` per tab), `chrome.rs`, `xvfb.rs`,
   `sessions.rs`, `mcp.rs`, `tools.rs` (the registry, removed tools, our descriptions and `tabs`), `instructions.md`.
 - `tests/integration.rs`: through the MCP binary with real Chrome on Xvfb, against `tests/fixtures/`.
 - `examples/detection.rs` (the detection gate) and `examples/mcp_call.rs` (call tools by hand). Both run another
@@ -109,10 +118,11 @@ Upstream paths are under `rust/crates/`:
 
 | Upstream | Ours | How |
 | --- | --- | --- |
-| `browse-core`, `browse-page`, `browse-capture` | `vendor/browse/<crate>` | Merge, keeping our marked edits |
+| `browse-core`, `browse-cdp`, `browse-page`, `browse-capture` | `vendor/browse/<crate>` | Merge, keeping our marked edits |
 | `browse-relay/src/browser.rs`, `cdp.rs` | `src/browser.rs`, `src/cdp.rs` | Reference: port fixes to how tabs, targets, popups and child sessions behave |
-| `browse/src/mcp.rs`, `browse/src/protocol.rs` | `src/mcp.rs` | Reference: port MCP protocol fixes |
-| `browse-relay/src/instructions.md` | `src/instructions.md` | Reference: take advice that applies to us |
+| `browse/src/mcp.rs`, `browse/src/protocol.rs` | `src/mcp.rs` | Reference: port MCP protocol fixes and the skill |
+| `browse-relay/src/serve.rs` | `src/main.rs` | Reference: port how results are shaped (`structure`) |
+| `browse-relay/src/instructions.md` | `src/instructions.md` | Follow it, changing only what doesn't apply to us |
 
 Skip changes that only concern browse's own setup: the extension, pairing, the relay's HTTP server, the CLI,
 install and update, Windows, `browse-script`, and features we don't offer (read-only tabs, `allowedOrigins`, tab
@@ -120,8 +130,9 @@ groups, lending, handoff).
 
 ### 3. Triage each change against the design goals
 
-For each relevant upstream commit, decide whether to **take it**, **adapt it** or **skip it**, with a reason.
-Watch for these:
+Adopt upstream's refactors and clear fixes yourself, and decide code-level details yourself. Bring the user each new
+behavior you'd adapt or leave out, one at a time: a few sentences on what it does, and your recommendation. Never skip
+one without their approval, don't dump a long list, and don't use the question tool. Watch for these:
 
 - **New tools appear automatically.** `registry()` exposes every tool in `browse_page::tools()` and
   `browse_capture::tools()` that isn't in `NOT_OFFERED`. The test `offers_the_page_tools_screenshot_and_tabs` fails
@@ -133,7 +144,8 @@ Watch for these:
 - **New wording.** Upstream's descriptions and messages may mention the extension, the user's own browser, a person
   watching, handoff, or removed tools. `descriptions_mention_nothing_agent_browser_lacks` catches some of these,
   but read new wording yourself as well. Check tool results and error messages too, not just descriptions.
-- **Trait changes in `browse-core`** (`Browser`, `Cdp`, `Tool`, `ToolContext`, `TabState`). Implement the change in
+- **Trait changes in `browse-core`** (`Browser`, `TabDriver`, `Tool`, `ToolContext`, `TabState`) and in
+  `browse-cdp`'s `Cdp`. Implement the change in
   `src/browser.rs` or `src/cdp.rs` the way it fits a session-owned Chrome. Use the relay's version as a reference,
   not as a template.
 - **Stealth.** Look for anything that sends `Runtime.enable`, adds page-visible state, or changes the injected
