@@ -13,18 +13,20 @@ design goals before you change anything.
 through a Chrome extension and a paired relay. A person is there to watch, take over (`handoff`, `demonstrate`), or
 lend tabs.
 
-**agent-browser** gives agents a *fresh, throwaway, credential-free* browser that runs in the background, unattended,
-and is hard for sites to tell apart from a person's. Nobody watches it. It's mainly for OpenCode.
+**agent-browser** gives agents a browser that runs in the background, unattended, and is hard for sites to tell apart
+from a person's: *fresh, throwaway and credential-free* by default, or a saved profile the user signed in to for their
+agents. Nobody watches it. It's mainly for OpenCode.
 
 These are the user's decisions. Keep each of them, and don't add rules of your own. If a change seems to need
 breaking one, or a goal seems to block something useful, stop and ask the user. Don't decide it yourself.
 
 1. **One Chrome process per agent session**, keyed by the request's `_meta` session ID. Each gets a fresh temporary
-   profile and home, deleted on `close`, after the idle timeout, or when the server exits.
+   profile and home, deleted on `close`, after the idle timeout, or when the server exits, unless it asked for a saved
+   profile (goal 11): then only its temporary home is deleted.
    - Don't use browser contexts in a shared Chrome to save memory. They're off-the-record, so sites can detect
      incognito from the storage quota, and one crash or hang would take down every session. `AGENT_BROWSER_MAX_SESSIONS`
      with LRU eviction bounds the memory instead.
-2. **Headed Chrome on Xvfb, never headless, and never on the real screen.** Headless was measured and does worse: a
+2. **Headed Chrome on Xvfb, never headless, and never on the real screen** (except the user's own `login`, goal 11). Headless was measured and does worse: a
    `HeadlessChrome` UA, an 800×600 screen and no pointer get it flagged as Robot on BrowserScan and 67% headless on
    CreepJS. Keep `--ozone-platform=x11`, the stripped Wayland and desktop variables, `DBUS_SESSION_BUS_ADDRESS=disabled:`,
    the private `HOME`, the X authority cookie and the `_NET_WORKAREA` set in-process.
@@ -64,8 +66,22 @@ breaking one, or a goal seems to block something useful, stop and ask the user. 
    tools in the instructions, and put guidance about one argument in that argument's description.
 9. **Little configuration.** The `AGENT_BROWSER_*` variable names and the binary name stay stable for existing installs.
    Removed variables are ignored if set, never an error.
-10. **Out of scope:** proxies, persistent profiles or saved logins, visible windows, recording,
-    non-Linux platforms.
+10. **Out of scope:** proxies, visible windows for agents, recording, non-Linux platforms.
+11. **Saved profiles hold the user's logins, and agents opt in to them.**
+    - The user signs in once with `agent-browser login [name]` (default `main`): a plain Chrome on their screen with
+      the profile, without DevTools or our stealth flags, so sites see an ordinary sign-in. This is the only Chrome
+      that appears on the real screen. Profiles live in `$XDG_DATA_HOME/agent-browser/profiles/<name>`, and deleting
+      the folder deletes one.
+    - Agents pick one with `navigate`'s `profile` argument, whose description lists the saved ones. Without it a
+      session gets a fresh profile, as before. A session's profile is fixed while its browser runs: switching needs
+      `close`.
+    - One browser at a time uses a profile, across server processes and `login`, through a lock file. A second session
+      that asks for it gets an error, not a shared browser.
+    - Its agent Chrome launches exactly like a fresh one (the same flags, environment and Xvfb), only with the saved
+      `--user-data-dir`. Both it and `login` use `--password-store=basic`, so cookies written in one decrypt in the
+      other.
+    - What agents do with the user's accounts is the user's risk: they signed in for their agents. Don't add
+      confirmations, read-only modes or site limits for saved profiles.
 
 ### Workarounds need evidence
 
@@ -76,6 +92,7 @@ the current ones was tested this way:
 | --- | --- |
 | Startup-tab swap (`src/browser.rs`) | `--disable-blink-features=AutomationControlled` shows an infobar on Chrome's first tab and makes its viewport 56 px shorter |
 | `--keep-alive-for-test` (`src/chrome.rs`) | Without it, Chrome quits about 50 ms after its last tab closes, which takes the session's cookies with it. It's a test switch, so check that it still works after a Chrome update |
+| Waiting for Chrome to exit after `Browser.close` with a saved profile (`src/browser.rs`) | Signalling its process group right away loses the cookies and storage it hadn't written to disk yet; the saved-profile integration test catches it |
 | `Page.bringToFront` on the tab in use (`src/browser.rs`) | Chrome doesn't paint background tabs, so screenshots of them stall for up to 15 s and their window geometry is wrong |
 
 Going back and forward needs no workaround: an integration test covers returning to a cached page with a cross-site
@@ -90,7 +107,7 @@ you do add one, prove it the same way and say so in your report.
   `grep -rn "agent-browser:" vendor/browse`.
 - `src/`: our binary. `cdp.rs` (the pipe), `browser.rs` (implements `browse_core::Browser`, with a
   `browse_cdp::CdpTabDriver` per tab), `chrome.rs`, `xvfb.rs`,
-  `sessions.rs`, `mcp.rs`, `tools.rs` (the registry, removed tools, our descriptions and `tabs`), `instructions.md`.
+  `sessions.rs`, `profiles.rs` (saved profiles, their lock and `login`), `mcp.rs`, `tools.rs` (the registry, removed tools, our descriptions and `tabs`), `instructions.md`.
 - `tests/integration.rs`: through the MCP binary with real Chrome on Xvfb, against `tests/fixtures/`.
 - `examples/detection.rs` (the detection gate) and `examples/mcp_call.rs` (call tools by hand). Both run another
   build with `AGENT_BROWSER_BIN`.
