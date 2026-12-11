@@ -140,6 +140,7 @@ fn browse_owned() -> Vec<PathBuf> {
         let base = std::env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute());
         if let Some(dir) = base.or_else(|| home.as_ref().map(|h| h.join(fallback))) {
             folders.push(dir.join("browse"));
+            folders.push(dir.join("agent-browser")); // agent-browser: its saved profiles hold the user's cookies
         }
     }
     for variable in ["APPDATA", "LOCALAPPDATA"] {
@@ -186,7 +187,7 @@ fn has_non_system_symlink(target: &Path, roots: &[PathBuf]) -> anyhow::Result<bo
 fn check_canonical(roots: &[PathBuf], target: &Path, operation: &str, allow_shared_leaf: bool) -> anyhow::Result<PathBuf> {
     let resolved = real_target(target);
     if is_browse_owned(&resolved, &browse_owned()) {
-        bail_user!("{operation}: {} is inside browse's own files, which tools cannot access", target.display());
+        bail_user!("{operation}: {} is inside agent-browser's own files, which tools cannot access", target.display()); // agent-browser: was browse's
     }
     let Some(root) = root_of(&resolved, roots).cloned() else {
         bail_user!("{operation}: {} is outside the file roots {}", target.display(), describe(roots));
@@ -250,6 +251,9 @@ fn check_upload_with_owned(path: &str, roots: &[PathBuf], owned: &[PathBuf]) -> 
     // agent-browser: with / as the root, any regular file may be uploaded, whoever owns it or its folders.
     if roots.iter().any(|root| root == Path::new("/")) {
         let real = std::fs::canonicalize(target).map_err(|error| anyhow::anyhow!("upload: {path}: {error}"))?;
+        if is_browse_owned(&real, owned) {
+            anyhow::bail!("upload: {path} is inside agent-browser's own files, which tools cannot access");
+        }
         if !std::fs::metadata(&real)?.is_file() {
             anyhow::bail!("upload: {path} is not a regular file");
         }
@@ -261,7 +265,7 @@ fn check_upload_with_owned(path: &str, roots: &[PathBuf], owned: &[PathBuf]) -> 
     }
     let real = std::fs::canonicalize(target).map_err(|error| anyhow::anyhow!("upload: {path}: {error}"))?;
     if is_browse_owned(&real, owned) {
-        anyhow::bail!("upload: {path} is inside browse's own files, which tools cannot access");
+        anyhow::bail!("upload: {path} is inside agent-browser's own files, which tools cannot access"); // agent-browser: was browse's
     }
     let Some(root) = root_of(&real, &roots) else {
         anyhow::bail!("upload: {path} is outside the file roots {} ({INLINE_UPLOAD_HINT})", describe_upload_roots(&roots));
@@ -623,7 +627,22 @@ mod tests {
         let error = check_upload_with_owned(token.to_str().unwrap(), std::slice::from_ref(&root), std::slice::from_ref(&browse_dir))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("browse's own files"), "{error}");
+        assert!(error.contains("agent-browser's own files"), "{error}"); // agent-browser: was browse's
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // agent-browser: with / as the root, its own files stay off limits too.
+    #[test]
+    fn upload_from_anywhere_still_refuses_owned_files() {
+        let root = temp_root("upload-owned-anywhere");
+        let profile = root.join("agent-browser/profiles/main");
+        std::fs::create_dir_all(&profile).unwrap();
+        let cookies = profile.join("Cookies");
+        std::fs::write(&cookies, "secret").unwrap();
+        let owned = [root.join("agent-browser")];
+        let error = check_upload_with_owned(cookies.to_str().unwrap(), &[PathBuf::from("/")], &owned).unwrap_err().to_string();
+        assert!(error.contains("agent-browser's own files"), "{error}");
+        assert!(check_upload_with_owned(root.join("agent-browser/../agent-browser/profiles/main/Cookies").to_str().unwrap(), &[PathBuf::from("/")], &owned).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

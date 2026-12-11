@@ -82,6 +82,9 @@ breaking one, or a goal seems to block something useful, stop and ask the user. 
       other.
     - What agents do with the user's accounts is the user's risk: they signed in for their agents. Don't add
       confirmations, read-only modes or site limits for saved profiles.
+    - Tools never read or write agent-browser's own folders (`$XDG_DATA_HOME/agent-browser` and the other XDG
+      bases), as browse keeps tools out of its own: `upload` can't send a profile's cookie database to a site, and
+      `screenshot` can't overwrite it. A marked edit in `browse-core/src/files.rs` adds them to browse's list.
 
 ### Workarounds need evidence
 
