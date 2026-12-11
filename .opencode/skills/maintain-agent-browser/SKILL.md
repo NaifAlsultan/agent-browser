@@ -198,11 +198,13 @@ Run everything in the dev shell (`nix develop`). It provides Chrome, Xvfb and `B
 3. **The detection gate**, whenever stealth could be affected: Chrome or nixpkgs updates, launch flags, the
    environment, `cdp.rs` or `browser.rs`, injected scripts, human input, or a browse update that touches them. It
    needs the network and a GPU. Run the last released build as a baseline on the same machine, then the change, and
-   compare the full results, not only the summary:
+   compare the full results, not only the summary. `cargo run --example` doesn't rebuild the server binary, so build
+   it first, and `rev` needs the full commit hash:
 
    ```bash
-   nix build "git+file://$PWD?rev=<baseline commit>" -o /tmp/ab-baseline
+   nix build "git+file://$PWD?rev=$(git rev-parse <baseline commit>)" -o /tmp/ab-baseline
    AGENT_BROWSER_BIN=/tmp/ab-baseline/bin/agent-browser cargo run --release --example detection -- /tmp/ab-detect-baseline
+   cargo build --release --bin agent-browser
    cargo run --release --example detection -- /tmp/ab-detect-new
    ```
 
@@ -214,7 +216,8 @@ Run everything in the dev shell (`nix develop`). It provides Chrome, Xvfb and `B
      `exposeFunctionLeak` and `storagePartitioning`.
 
    **If the change does worse on any page, stop and report to the user.** Don't trade detection for a feature.
-4. For a change in behavior, also try it by hand: `cargo run --example mcp_call -- '[["navigate", {"url": "..."}], ...]'`.
+4. For a change in behavior, also try it by hand, after `cargo build --bin agent-browser`:
+   `cargo run --example mcp_call -- '[["navigate", {"url": "..."}], ...]'`.
 
 Report results honestly: what failed, what was skipped and why, and what you only assumed.
 
