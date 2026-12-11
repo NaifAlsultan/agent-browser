@@ -1,8 +1,8 @@
 # Vendored from browse
 
 These crates come from [browse](https://github.com/anomalyco/browse) (MIT, see [`LICENSE`](LICENSE)), at commit
-[`2cae338516d6f85e070ac2f731271f168cbeb14d`](https://github.com/anomalyco/browse/tree/2cae338516d6f85e070ac2f731271f168cbeb14d/rust/crates)
-(v0.2.0), from upstream's `rust/crates/`:
+[`9f66c2429fec2f9b2b7ccc6186b816934db5d6de`](https://github.com/anomalyco/browse/tree/9f66c2429fec2f9b2b7ccc6186b816934db5d6de/rust/crates)
+(v0.4.0), from upstream's `rust/crates/`:
 
 | Crate | What agent-browser uses it for |
 | --- | --- |

@@ -5,6 +5,7 @@
 //! (`browse-page`, `browse-capture`, `browse-script`, and the relay's tab/policy layer) program solely against
 //! these traits.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -142,6 +143,9 @@ pub enum CloseReason {
     Crashed,
     Detached(String),
     BrowserDisconnected,
+    /// Chrome detached the debugger from the tab and browse attached it again (another extension's frame in the
+    /// page, say). The page stays, but the new attachment starts with nothing enabled, so events in between are lost.
+    Reattached,
 }
 
 impl fmt::Display for CloseReason {
@@ -151,6 +155,10 @@ impl fmt::Display for CloseReason {
             CloseReason::Crashed => write!(f, "its tab crashed"),
             CloseReason::Detached(reason) => write!(f, "its tab went away ({reason})"),
             CloseReason::BrowserDisconnected => write!(f, "the browser disconnected"),
+            CloseReason::Reattached => write!(
+                f,
+                "Chrome detached browse from its tab and browse attached again (often another extension's popup in the page), so anything after that was missed"
+            ),
         }
     }
 }
@@ -226,12 +234,38 @@ pub enum BrowserEvent {
     Disconnected,
 }
 
+/// Where a direct browser opens a new tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum WindowPlacement {
+    /// Browser's default window.
+    #[default]
+    Default,
+    /// Open this tab in a new window of its own.
+    NewWindow,
+    /// Open this tab in the same window as an existing target.
+    Beside(TargetId),
+}
+
 /// Browser-level control driver (`cdp+extension`, `cdp+ws`, `bidi+ws`, ...).
 #[async_trait]
 pub trait BrowserDriver: Send + Sync {
     fn info(&self) -> &DriverInfo;
     fn events(&self) -> broadcast::Receiver<BrowserEvent>;
     async fn open(&self, url: Option<&str>, opts: &TabOptions) -> DriverResult<TargetId>;
+    /// Opens a new tab with explicit window placement (`NewWindow` or `Beside(target)`). Drivers without window
+    /// placement accept `Default` via `open` and return `DriverError::Unsupported` for explicit placement.
+    async fn open_placed(&self, url: Option<&str>, opts: &TabOptions, placement: &WindowPlacement) -> DriverResult<TargetId> {
+        match placement {
+            WindowPlacement::Default => self.open(url, opts).await,
+            WindowPlacement::NewWindow | WindowPlacement::Beside(_) => Err(DriverError::Unsupported("window placement")),
+        }
+    }
+    /// Returns each live top-level target's browser window id (opaque protocol string, e.g. WebDriver BiDi
+    /// `clientWindow`). When `targets` is empty, returns all top-level targets the browser knows; when non-empty,
+    /// filters to those targets.
+    async fn target_windows(&self, _targets: &[TargetId]) -> DriverResult<HashMap<TargetId, String>> {
+        Ok(HashMap::new())
+    }
     async fn close(&self, target: &TargetId) -> DriverResult<()>;
     /// Attach to `target` and return a ready-to-use `TabDriver` (no separate init step).
     async fn attach(&self, target: &TargetId) -> DriverResult<Arc<dyn TabDriver>>;
@@ -845,6 +879,28 @@ pub struct ScreencastFrame {
 // Core TabDriver & CaptureDriver traits
 // ---------------------------------------------------------------------------
 
+/// A tab's network-quiet signal (`TabDriver::network_quiet`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetQuiet {
+    /// No request younger than 1 s in flight, and none started or finished for the quiet window.
+    pub quiet: bool,
+    /// Requests younger than 1 s still in flight when it answered.
+    pub inflight: u32,
+    /// Time since a request last started or finished (or the document committed).
+    pub since_last: Duration,
+}
+
+/// Whether `TabDriver::network_quiet` tells a driver that watches requests only for this signal to stop watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetQuietDisarm {
+    /// Keep watching the tab.
+    Never,
+    /// Stop watching once the query answers with no requests in flight.
+    IfIdle,
+    /// Stop watching unconditionally once the query answers, even while requests remain in flight.
+    Always,
+}
+
 /// Protocol-agnostic control interface for one browser tab.
 ///
 /// Drivers own their internal frame tree, document ids, isolated worlds, and session routing.
@@ -926,6 +982,15 @@ pub trait TabDriver: Send + Sync {
     /// The page printed as PDF bytes, as the browser's print would lay it out.
     async fn print_pdf(&self, _options: PdfOptions) -> DriverResult<Vec<u8>> {
         Err(DriverError::Unsupported("printing to PDF"))
+    }
+
+    /// Waits up to `max` for the tab's network to go quiet: no request younger than 1 s in flight (main frame,
+    /// frames, scripts, fetch/XHR) and none started or finished for `quiet`. Answers at once when it already is;
+    /// at `max`, answers with `quiet: false`. `Unsupported` when the driver can't tell (an older extension, or a
+    /// document past the extension's watch window), so callers keep their own wait. `disarm`: whether a driver
+    /// that watches requests only for this signal should stop watching once it answers.
+    async fn network_quiet(&self, _quiet: Duration, _max: Duration, _disarm: NetQuietDisarm) -> DriverResult<NetQuiet> {
+        Err(DriverError::Unsupported("network_quiet"))
     }
 
     fn capture(&self) -> &dyn CaptureDriver;
@@ -1032,6 +1097,7 @@ guarded_tab_driver! {
         async fn screenshot(&self, shot: Screenshot) -> DriverResult<Image>;
         async fn interrupt(&self, frame: Option<&FrameId>) -> DriverResult<()>;
         async fn print_pdf(&self, options: PdfOptions) -> DriverResult<Vec<u8>>;
+        async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> DriverResult<NetQuiet>;
     }
     write {
         "reload"   => async fn reload(&self, bypass_cache: bool) -> DriverResult<()>;

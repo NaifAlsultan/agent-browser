@@ -54,3 +54,29 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# From browse: these hot dependencies (PNG encode/decode, deflate, checksums, JSON, base64) run at full speed. Measured
+# there: a labeled screenshot's CPU time 29.4 → 16.8 ms, for an 8% larger binary.
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.base64]
+opt-level = 3

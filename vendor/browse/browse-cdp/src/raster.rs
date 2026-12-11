@@ -145,7 +145,10 @@ impl CdpTabDriver {
         if let Some((x, y, width, height, scale)) = clip {
             params["clip"] = json!({ "x": x, "y": y, "width": width, "height": height, "scale": scale });
         }
-        if format != ImageFormat::Png {
+        if format == ImageFormat::Png {
+            // Chrome trades PNG size for encode time; only Chrome's PNG encoder reads this flag.
+            params["optimizeForSpeed"] = json!(true);
+        } else {
             params["quality"] = json!(quality.unwrap_or(80));
         }
         // A background/occluded tab's screenshot can wait for a compositor frame that never comes; tiny JPEG
@@ -153,20 +156,25 @@ impl CdpTabDriver {
         let mut nudge = params.clone();
         nudge["format"] = json!("jpeg");
         nudge["quality"] = json!(1);
-        if nudge.get("clip").is_some()
-            && let Some(object) = nudge.as_object_mut()
-        {
-            object.remove("captureBeyondViewport");
+        if let Some(object) = nudge.as_object_mut() {
+            object.remove("optimizeForSpeed");
+            if object.contains_key("clip") {
+                object.remove("captureBeyondViewport");
+            }
         }
         let cdp = self.shared.cdp.clone();
+        // The nudge sends live in a JoinSet: dropping this future (as the select below does when the capture
+        // finishes first) aborts every nudge still pending, so no stray screenshots outlive the capture.
+        let mut tasks = tokio::task::JoinSet::new();
         let nudges = async move {
             for delay in [600u64, 1_000, 1_500, 2_000, 3_000, 5_000, 8_000] {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
                 let cdp = cdp.clone();
                 let nudge = nudge.clone();
-                tokio::spawn(async move {
+                tasks.spawn(async move {
                     let _ = cdp.send("Page.captureScreenshot", nudge, None).await;
                 });
+                while tasks.try_join_next().is_some() {}
             }
             std::future::pending::<()>().await;
         };
@@ -177,10 +185,15 @@ impl CdpTabDriver {
         let data = result
             .get("data")
             .and_then(Value::as_str)
-            .ok_or_else(|| DriverError::Protocol("Chrome returned no image".into()))?;
-        base64::engine::general_purpose::STANDARD
-            .decode(data)
-            .map_err(|error| DriverError::Protocol(format!("invalid screenshot image data: {error}")))
+            .ok_or_else(|| DriverError::Protocol("Chrome returned no image".into()))?
+            .to_string();
+        tokio::task::spawn_blocking(move || {
+            base64::engine::general_purpose::STANDARD
+                .decode(&data)
+                .map_err(|error| DriverError::Protocol(format!("invalid screenshot image data: {error}")))
+        })
+        .await
+        .map_err(|error| DriverError::Protocol(format!("screenshot decode task failed: {error}")))?
     }
 
     async fn capture_tiled(&self, x: f64, y: f64, width: f64, height: f64, scale: f64) -> DriverResult<Vec<u8>> {
@@ -192,9 +205,8 @@ impl CdpTabDriver {
             return Err(DriverError::Refused("too large to stitch (over 16 megapixels)".into()));
         }
         let strip = (TILE_SIDE / per_css).floor().max(1.0);
-        let mut rgba = Vec::new();
-        let mut stitched_height = 0u32;
         let expected_width = total_width as u32;
+        let mut raw_tiles = Vec::new();
         let mut offset = 0.0;
         while offset < height {
             let part = strip.min(height - offset);
@@ -205,15 +217,24 @@ impl CdpTabDriver {
             let png_bytes = self
                 .capture_raw(ImageFormat::Png, None, Some((left, top, tw, th, scale)), true)
                 .await?;
-            let tile = browse_core::image::decode_png(&png_bytes)?;
-            if tile.width != expected_width {
-                return Err(DriverError::Protocol("tiles came back with different widths".into()));
-            }
-            stitched_height += tile.height;
-            rgba.extend_from_slice(&tile.data);
+            raw_tiles.push(png_bytes);
             offset += part;
         }
-        browse_core::image::encode_png(&browse_core::image::Rgba { width: expected_width, height: stitched_height, data: rgba })
+        tokio::task::spawn_blocking(move || -> DriverResult<Vec<u8>> {
+            let mut rgba = Vec::new();
+            let mut stitched_height = 0u32;
+            for png_bytes in raw_tiles {
+                let tile = browse_core::image::decode_png(&png_bytes)?;
+                if tile.width != expected_width {
+                    return Err(DriverError::Protocol("tiles came back with different widths".into()));
+                }
+                stitched_height += tile.height;
+                rgba.extend_from_slice(&tile.data);
+            }
+            browse_core::image::encode_png(&browse_core::image::Rgba { width: expected_width, height: stitched_height, data: rgba })
+        })
+        .await
+        .map_err(|error| DriverError::Protocol(format!("tiled screenshot stitch failed: {error}")))?
     }
 
     pub(crate) async fn take_screenshot(&self, shot: Screenshot) -> DriverResult<Image> {
@@ -246,7 +267,11 @@ impl CdpTabDriver {
                 }
             }
             let png = self.capture_raw(ImageFormat::Png, None, None, false).await?;
-            return cut(png, &on_screen, shot.format, shot.quality);
+            let format = shot.format;
+            let quality = shot.quality;
+            return tokio::task::spawn_blocking(move || cut(png, &on_screen, format, quality))
+                .await
+                .map_err(|error| DriverError::Protocol(format!("screenshot crop failed: {error}")))?;
         }
         match self.capture_raw(shot.format, shot.quality, clip, beyond).await {
             Ok(bytes) => Ok(Image { bytes, format: shot.format, note: None }),

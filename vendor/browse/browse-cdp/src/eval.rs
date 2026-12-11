@@ -5,6 +5,7 @@ use std::time::Duration;
 use browse_core::{Arg, CallOptions, DocumentId, DriverError, DriverResult, Eval, Evaluated, FrameId, JsError, Realm, Receiver, RemoteRef, Returns, World};
 use serde_json::{Value, json};
 
+use crate::CdpError;
 use crate::wire::map_cdp_error;
 use crate::{CdpTabDriver, Shared, str_of};
 
@@ -47,8 +48,17 @@ impl Shared {
                 }),
                 session.as_deref(),
             )
-            .await
-            .map_err(map_cdp_error)?;
+            .await;
+        let created = match created {
+            Ok(created) => created,
+            // The frame the driver knew is gone (a navigation or reattach it missed): catch up so a retry finds the
+            // current one.
+            Err(CdpError::Protocol(message)) if session.is_none() && (message.contains("No frame with given id") || message.contains("Frame with the given id was not found")) => {
+                let _ = self.reconcile_frame_tree().await;
+                return Err(DriverError::Stale);
+            }
+            Err(error) => return Err(map_cdp_error(error)),
+        };
         let context_id = created["executionContextId"]
             .as_i64()
             .ok_or_else(|| DriverError::Protocol("Chrome did not create an isolated world for the frame".into()))?;
@@ -148,7 +158,8 @@ impl CdpTabDriver {
                     "objectId": doc_obj,
                     "returnByValue": return_by_value,
                     "awaitPromise": opts.await_promise,
-                    "generatePreview": true,
+                    // Previews walk getters and proxies in the page for data nothing reads.
+                    "generatePreview": false,
                 });
                 if opts.user_activation {
                     params["userGesture"] = json!(true);
@@ -186,7 +197,8 @@ impl CdpTabDriver {
             "arguments": encoded_args,
             "returnByValue": return_by_value,
             "awaitPromise": opts.await_promise,
-            "generatePreview": true,
+            // Previews walk getters and proxies in the page for data nothing reads.
+            "generatePreview": false,
         });
         if opts.user_activation {
             params["userGesture"] = json!(true);

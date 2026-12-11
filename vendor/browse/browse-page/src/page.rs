@@ -125,6 +125,8 @@ pub struct TabPage {
     pub input: tokio::sync::Mutex<crate::human::InputState>,
     /// Serializes uploads that click a file chooser, so they don't fight over interception.
     pub file_chooser: Arc<tokio::sync::Mutex<()>>,
+    /// The main document a snapshot last settled on (settle.rs): later snapshots of it don't wait again.
+    pub(crate) settled: Mutex<Option<u64>>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -169,6 +171,7 @@ impl TabPage {
             world_lock: tokio::sync::Mutex::new(()),
             input: tokio::sync::Mutex::new(crate::human::InputState::default()),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
+            settled: Mutex::new(None),
             pump,
         });
         let frames = driver.frames().await.map_err(driver_error)?;
@@ -190,6 +193,14 @@ impl TabPage {
 
     pub fn main_frame(&self) -> String {
         self.shared.state.lock().unwrap().main_frame.clone()
+    }
+
+    /// Reads the driver's frames again, for when a frame the page knew went stale (the debugger was attached again,
+    /// or events were missed).
+    pub async fn refresh_frames(&self) -> Result<()> {
+        let frames = self.shared.driver.frames().await.map_err(driver_error)?;
+        self.shared.sync_frames(&frames);
+        Ok(())
     }
 
     pub fn frame(&self, id: &str) -> Option<FrameInfo> {
