@@ -194,6 +194,11 @@ impl Connection {
     }
 
     pub async fn send(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value, CdpError> {
+        self.post(method, params, session)?.await.unwrap_or(Err(CdpError::Disconnected))
+    }
+
+    /// Writes the command now, so commands posted one after another reach Chrome in that order; the reply comes later.
+    pub fn post(&self, method: &str, params: Value, session: Option<&str>) -> Result<oneshot::Receiver<Result<Value, CdpError>>, CdpError> {
         if self.closed() {
             return Err(CdpError::Disconnected);
         }
@@ -209,7 +214,7 @@ impl Connection {
             self.pending.lock().unwrap().remove(&id);
             return Err(CdpError::Disconnected);
         }
-        answer.await.unwrap_or(Err(CdpError::Disconnected))
+        Ok(answer)
     }
 }
 

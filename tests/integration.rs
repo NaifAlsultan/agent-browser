@@ -35,7 +35,7 @@ struct Fixtures {
     url: String,
 }
 
-/// Serves tests/fixtures on 127.0.0.1; /file.bin is a download; other paths echo their query.
+/// Serves tests/fixtures on 127.0.0.1; /file.bin is a download; other paths echo their query, /slow after `ms`.
 async fn fixtures() -> Fixtures {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -50,6 +50,10 @@ async fn fixtures() -> Fixtures {
                 let target = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let (path, query) = target.split_once('?').unwrap_or((&target, ""));
                 let name = if path == "/" { "form.html" } else { path.trim_start_matches('/') };
+                if path == "/slow" {
+                    let ms = query.strip_prefix("ms=").and_then(|ms| ms.parse().ok()).unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 let (headers, body) = if name == "file.bin" {
                     ("Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"file.bin\"\r\n".to_string(), vec![7u8; 4096])
                 } else if let Ok(body) = std::fs::read(dir.join(name)).map_err(|_| ()).and_then(|b| if name.contains('/') { Err(()) } else { Ok(b) }) {
@@ -390,6 +394,23 @@ async fn a_stale_ref_fails_quickly() {
     let stale = server.call("click", json!({ "tab": 1, "ref": button }), A).await;
     assert!(stale.error && stale.text.contains(&button), "{}", stale.text);
     assert!(started.elapsed() < Duration::from_secs(8), "took {:?}", started.elapsed());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_snapshot_after_navigating_waits_for_the_requests_the_page_renders_from() {
+    let Some(_serial) = serial().await else { return };
+    let fixtures = fixtures().await;
+    let server = Server::start(&[("AGENT_BROWSER_DEBUG", "1")]).await;
+    server.ok("navigate", json!({ "url": format!("{}/late.html", fixtures.url) }), A).await;
+    let snapshot = server.ok("snapshot", json!({ "tab": 1 }), A).await;
+    assert!(snapshot.contains("link \"Late result\""), "{snapshot}");
+    server.ok("navigate", json!({ "tab": 1, "url": format!("{}/late.html?again", fixtures.url) }), A).await;
+    let snapshot = server.ok("snapshot", json!({ "tab": 1 }), A).await;
+    assert!(snapshot.contains("link \"Late result\""), "the next document's requests count too:\n{snapshot}");
+    let log = server.log.lock().unwrap().clone();
+    assert!(log.contains("net.quiet tab=1 quiet=true"), "the settle used the network signal:\n{log}");
+    assert!(!log.contains("net.command-failed"), "{log}");
     server.stop().await;
 }
 

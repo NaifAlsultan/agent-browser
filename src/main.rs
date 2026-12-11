@@ -4,6 +4,7 @@ mod chrome;
 mod config;
 mod log;
 mod mcp;
+mod net;
 mod process;
 mod profiles;
 mod sessions;

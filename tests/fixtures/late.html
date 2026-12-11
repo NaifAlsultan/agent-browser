@@ -1,0 +1,9 @@
+<!doctype html>
+<title>Late results</title>
+<h1>Results</h1>
+<ul id="results"></ul>
+<script>
+  fetch("/slow?ms=700").then((response) => response.text()).then(() => {
+    document.getElementById("results").innerHTML = '<li><a href="/result">Late result</a></li>'
+  })
+</script>

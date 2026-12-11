@@ -9,13 +9,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
-use browse_core::{Browser, HandoffResult, TabDriver, TabId, TabInfo, TabOptions, TabState};
+use browse_core::{Browser, HandoffResult, NetQuiet, NetQuietDisarm, TabDriver, TabId, TabInfo, TabOptions, TabState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::cdp::{BrowserEvent, Connection};
 use crate::chrome::{self, Chrome};
 use crate::config::Gpu;
+use crate::net::NetWatch;
 use crate::profiles::Held;
 use crate::xvfb::WorkArea;
 
@@ -176,7 +177,7 @@ impl AgentBrowser {
 
     async fn register(&self, target: &str, opener: Option<TabId>, url: &str) -> Result<TabId> {
         let inner = &self.0;
-        let (events, _) = broadcast::channel(4096);
+        let (events, watched) = broadcast::channel(4096);
         inner.connection.expect_target(target, events.clone());
         let attached = match inner.connection.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await {
             Ok(attached) => attached,
@@ -189,12 +190,15 @@ impl AgentBrowser {
         let mut tabs = inner.tabs.lock().unwrap();
         let id = tabs.next;
         tabs.next += 1;
+        let net = NetWatch::new(id, &session, post(&inner.connection));
+        tokio::spawn(net.clone().follow(watched));
         let cdp = Arc::new(TabCdp {
             browser: Arc::downgrade(inner),
             connection: inner.connection.clone(),
             tab: id,
             session: session.clone(),
             events: events.downgrade(),
+            net,
         });
         let driver = CdpTabDriver::new(cdp.clone());
         tabs.live.insert(
@@ -310,6 +314,23 @@ async fn follow(browser: Weak<Inner>, mut events: broadcast::Receiver<BrowserEve
     }
 }
 
+fn post(connection: &Arc<Connection>) -> crate::net::Post {
+    let connection = Arc::downgrade(connection);
+    Arc::new(move |method, params, session| {
+        let Some(connection) = connection.upgrade() else { return };
+        let answer = connection.post(method, params, Some(session));
+        tokio::spawn(async move {
+            let failed = match answer {
+                Ok(answer) => answer.await.unwrap_or(Err(CdpError::Disconnected)).err(),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = failed {
+                crate::debug!("net.command-failed", method = method, error = error);
+            }
+        });
+    })
+}
+
 fn pages(targets: &Value) -> Vec<String> {
     targets["targetInfos"].as_array().into_iter().flatten().filter(|t| t["type"] == "page").filter_map(|t| t["targetId"].as_str().map(str::to_string)).collect()
 }
@@ -404,6 +425,7 @@ pub struct TabCdp {
     tab: TabId,
     session: String,
     events: broadcast::WeakSender<CdpEvent>,
+    net: Arc<NetWatch>,
 }
 
 impl TabCdp {
@@ -456,6 +478,10 @@ impl Cdp for TabCdp {
             self.to_front().await?;
         }
         self.connection.send(method, params, Some(session_id.unwrap_or(&self.session))).await
+    }
+
+    async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> Result<Option<NetQuiet>, CdpError> {
+        Ok(self.net.quiet(quiet, max, disarm).await)
     }
 
     fn events(&self) -> broadcast::Receiver<CdpEvent> {
