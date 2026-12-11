@@ -162,8 +162,7 @@ one without their approval, don't dump a long list, and don't use the question t
   when upstream adds one. Don't just add it to the expected list: decide with the design goals whether to offer it
   or to add it to `NOT_OFFERED`, and ask the user if it's not clear.
 - **New arguments appear automatically, too.** Check the schema diffs. Strip an argument that only means something
-  in browse's extension, or one that takes or returns file paths, through `Adjusted { refused: ... }` in
-  `src/tools.rs`.
+  in browse's extension through `Adjusted { refused: ... }` in `src/tools.rs`. File paths are fine (goal 7).
 - **New wording.** Upstream's descriptions and messages may mention the extension, the user's own browser, a person
   watching, handoff, or removed tools. `descriptions_mention_nothing_agent_browser_lacks` catches some of these,
   but read new wording yourself as well. Check tool results and error messages too, not just descriptions.
