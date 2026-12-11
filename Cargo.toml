@@ -25,7 +25,6 @@ x11rb = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 base64.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
 
 [workspace]
 resolver = "3"

@@ -16,7 +16,6 @@ const NOT_OFFERED: &[(&str, &str)] = &[
     ("pdf", "take a full-page screenshot instead"),
     ("emulate", "the browser presents itself as it is"),
     ("screenshot_diff", "take a screenshot and compare it yourself"),
-    ("network", "requests can't be captured"),
     ("console", "the page's console can't be read"),
     ("recording", "the screen can't be recorded"),
     ("handoff", "no person watches this browser; tell the user what's needed instead"),
@@ -42,6 +41,7 @@ pub fn registry() -> Vec<Arc<dyn Tool>> {
             "navigate" => Arc::new(Adjusted { inner: tool, description: Some(NAVIGATE), refused: TAB_OPTIONS, parameters: &[] }),
             "screenshot" => Arc::new(Adjusted { inner: tool, description: Some(SCREENSHOT), refused: &[], parameters: &[("path", SCREENSHOT_PATH)] }),
             "upload" => Arc::new(Adjusted { inner: tool, description: Some(UPLOAD), refused: &[], parameters: &[] }),
+            "network" => Arc::new(Adjusted { inner: tool, description: Some(NETWORK), refused: &[], parameters: &[] }),
             _ => tool,
         });
     }
@@ -129,6 +129,8 @@ const NAVIGATE: &str = "Open a page. Without `tab` it opens a new tab at `url` a
 const SCREENSHOT: &str = "Capture the tab as an image: the viewport (default), the full page, one element (a snapshot ref, including refs inside iframes, or a selector, resolved exactly like the page tools) or a rectangle (clip, viewport CSS pixels). By default image pixels are CSS pixels, so a point (x, y) in a viewport screenshot is the same (x, y) mouse tools use. Returns the image and {width, height} (actual image pixels), or with path saves it there and returns {path, bytes, width, height}; images are scaled down to at most 8000 px per side (a note says so). fullPage on a page taller or wider than the viewport, and clips reaching outside it, make Chrome briefly resize the page (pages see resize events); elements are scrolled into view instead when they fit. labels: true numbers the visible interactive elements on the image (drawn on the PNG, nothing is added to the page) and returns [{label, role, text, context, selector, rect:[x,y,w,h]}] so an element seen in the image can be targeted by selector or by its rect's center.";
 
 const UPLOAD: &str = "Set the files of a file input (input[type=file], or its label) without opening the file chooser. It also accepts a button or element that opens a file chooser: it is clicked, then the files are set on the input the chooser would fill. files are absolute paths on this machine, or inline { name, data } objects whose data is the file's bytes as base64. Chrome reads paths straight from disk (no size limit, real input and change events). Inline files are copied in and fit about 10 MB per call, and mixing them with paths copies the paths in too (at most 50 MB per call). The reply's via says whether Chrome read them from disk (paths) or they were copied in (copy).";
+
+const NETWORK: &str = "Capture a tab's network traffic. One capture per tab. start begins capturing (filters optional); status returns counters only; stop ends it and returns every exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they can't be checked for credentials. If the tab closes, the capture ends and the next stop still returns what it captured, with endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all cookie values, secret-named query/fragment/JSON/form fields, token-like path segments, and known values where they reappear in URLs, headers and JSON bodies (inside JSON bodies a value under 16 characters is matched only if it came from a password or one-time-code field, or from a secret-named URL query or fragment field and is at least 8 characters). A capture ends itself after maxDurationMs.";
 
 const SCREENSHOT_PATH: &str = "Save here instead of returning the image: an absolute path. Missing folders are created, and an existing file is replaced.";
 
@@ -251,6 +253,7 @@ mod tests {
                 "upload",
                 "webmcp",
                 "screenshot",
+                "network",
                 "tabs",
                 "close"
             ]

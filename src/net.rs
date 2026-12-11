@@ -5,16 +5,17 @@
 //!
 //! Unlike the extension's listeners, Network stays enabled for the tab's whole life (on it and its out-of-process
 //! iframes, buffering no bodies): enabled once a navigation has started, Chrome doesn't report the new document's own
-//! requests.
+//! requests. The pipe's reader hands every event of the tab to `NetWatch` first, and Network events go on to the tab's
+//! stream only while a `network` capture listens there.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use browse_cdp::CdpEvent;
-use browse_core::{NetQuiet, NetQuietDisarm, TabId};
+use browse_core::{NetQuiet, NetQuietDisarm};
 use serde_json::{Value, json};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 /// How long after a main-frame commit a tab's requests are counted.
 const ARM: Duration = Duration::from_secs(5);
@@ -25,10 +26,6 @@ const COUNTED: &[&str] = &["Document", "Script", "XHR", "Fetch", "EventSource", 
 
 /// Writes a command for a session at once, ahead of any sent after it; the reply isn't awaited.
 pub type Post = Arc<dyn Fn(&'static str, Value, &str) + Send + Sync>;
-
-fn enable(post: &Post, session: &str) {
-    post("Network.enable", json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0 }), session);
-}
 
 struct Activity {
     inflight: HashMap<String, Instant>,
@@ -75,103 +72,100 @@ impl Activity {
 
 struct State {
     activity: Activity,
-    /// Requests are counted: the main frame committed under ARM ago, and the settle hasn't said it's done.
-    armed: bool,
-    /// Bumped by each commit, so an older window's expiry leaves a newer one alone.
-    commits: u64,
+    /// Requests are counted until then: ARM after the main frame's commit, unless the settle said it's done first.
+    armed_until: Option<Instant>,
+    /// A `network` capture enabled Network itself and reads its events from the tab's stream.
+    capturing: bool,
 }
 
 pub struct NetWatch {
-    tab: TabId,
     post: Post,
+    /// The tab's own session, known once it's attached.
+    session: OnceLock<String>,
     state: Mutex<State>,
     wake: watch::Sender<u64>,
 }
 
 impl NetWatch {
-    /// Enables Network on the tab's `session` before anything else is sent to it.
-    pub fn new(tab: TabId, session: &str, post: Post) -> Arc<NetWatch> {
-        enable(&post, session);
+    pub fn new(post: Post) -> Arc<NetWatch> {
         Arc::new(NetWatch {
-            tab,
             post,
-            state: Mutex::new(State { activity: Activity { inflight: HashMap::new(), last: Instant::now() }, armed: false, commits: 0 }),
+            session: OnceLock::new(),
+            state: Mutex::new(State { activity: Activity { inflight: HashMap::new(), last: Instant::now() }, armed_until: None, capturing: false }),
             wake: watch::channel(0).0,
         })
     }
 
-    /// Follows the tab's events until its stream closes.
-    pub async fn follow(self: Arc<Self>, mut events: broadcast::Receiver<CdpEvent>) {
-        loop {
-            match events.recv().await {
-                Ok(event) => self.handle(&event),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-        self.disarm();
+    /// The tab is attached on `session`: enable Network there before anything else is sent to it.
+    pub fn attached(&self, session: &str) {
+        let _ = self.session.set(session.to_string());
+        self.enable(session);
     }
 
-    fn handle(self: &Arc<Self>, event: &CdpEvent) {
+    fn enable(&self, session: &str) {
+        (self.post)("Network.enable", json!({ "maxTotalBufferSize": 0, "maxResourceBufferSize": 0, "maxPostDataSize": 0 }), session);
+    }
+
+    /// A `network` capture enabled Network with its own settings (bodies buffered) and listens on the tab's stream.
+    pub fn capture_started(&self) {
+        self.state.lock().unwrap().capturing = true;
+    }
+
+    /// A `network` capture asked to disable Network: it stops listening, and Network goes back to buffering nothing.
+    pub fn capture_ended(&self) {
+        self.state.lock().unwrap().capturing = false;
+        if let Some(session) = self.session.get() {
+            self.enable(session);
+        }
+    }
+
+    /// Reads one of the tab's events, on the pipe's reader thread. Whether the tab's stream gets it too.
+    pub fn seen(&self, event: &CdpEvent) -> bool {
         let params = &event.params;
         let child = event.session_id.as_deref();
+        let now = Instant::now();
         match event.method.as_str() {
-            "Page.frameNavigated" if child.is_none() && params["frame"].get("parentId").is_none() => self.arm(),
-            "Target.attachedToTarget" if params["targetInfo"]["type"] == "iframe" => {
-                enable(&self.post, params["sessionId"].as_str().unwrap_or_default());
-            }
-            "Network.requestWillBeSent" => {
-                let mut st = self.state.lock().unwrap();
-                if st.armed {
-                    let kind = params["type"].as_str().unwrap_or("Other");
-                    st.activity.started(key(child, params), kind, Instant::now());
-                }
-            }
-            "Network.loadingFinished" | "Network.loadingFailed" => {
-                let counted = {
+            "Page.frameNavigated" if child.is_none() && params["frame"].get("parentId").is_none() => {
+                {
                     let mut st = self.state.lock().unwrap();
-                    st.armed && st.activity.finished(&key(child, params), Instant::now())
+                    st.activity.committed(now);
+                    st.armed_until = Some(now + ARM);
+                }
+                self.notify();
+            }
+            "Target.attachedToTarget" if params["targetInfo"]["type"] == "iframe" => {
+                self.enable(params["sessionId"].as_str().unwrap_or_default());
+            }
+            method if method.starts_with("Network.") => {
+                let (counted, capturing) = {
+                    let mut st = self.state.lock().unwrap();
+                    let armed = st.armed_until.is_some_and(|until| now < until);
+                    let counted = match method {
+                        "Network.requestWillBeSent" if armed => {
+                            st.activity.started(key(child, params), params["type"].as_str().unwrap_or("Other"), now);
+                            false
+                        }
+                        "Network.loadingFinished" | "Network.loadingFailed" if armed => st.activity.finished(&key(child, params), now),
+                        _ => false,
+                    };
+                    (counted, st.capturing)
                 };
                 if counted {
                     self.notify();
                 }
+                return capturing;
             }
             _ => {}
         }
+        true
     }
 
     fn notify(&self) {
         self.wake.send_modify(|n| *n = n.wrapping_add(1));
     }
 
-    /// The main frame committed: count the new document's requests for the next ARM.
-    fn arm(self: &Arc<Self>) {
-        let commit = {
-            let mut st = self.state.lock().unwrap();
-            st.activity.committed(Instant::now());
-            st.armed = true;
-            st.commits += 1;
-            st.commits
-        };
-        self.notify();
-        let watch = Arc::downgrade(self);
-        tokio::spawn(async move {
-            tokio::time::sleep(ARM).await;
-            if let Some(watch) = watch.upgrade()
-                && watch.state.lock().unwrap().commits == commit
-            {
-                watch.disarm();
-            }
-        });
-    }
-
-    fn disarm(&self) {
-        self.state.lock().unwrap().armed = false;
-        self.notify();
-    }
-
     /// Waits up to `max` for the tab to be quiet for `quiet` (`TabDriver::network_quiet`). None when its requests aren't
-    /// counted: no document committed in the last 5 s, the settle already finished with it, or the tab closed.
+    /// counted: no document committed in the last 5 s, or the settle already finished with it.
     pub async fn quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> Option<NetQuiet> {
         let deadline = Instant::now() + max;
         let mut wake = self.wake.subscribe();
@@ -179,10 +173,10 @@ impl NetWatch {
             wake.mark_unchanged();
             let (answer, next) = {
                 let mut st = self.state.lock().unwrap();
-                if !st.armed {
-                    return None;
-                }
-                st.activity.status(Instant::now(), quiet)
+                let now = Instant::now();
+                let until = st.armed_until.filter(|until| now < *until)?;
+                let (answer, next) = st.activity.status(now, quiet);
+                (answer, next.min(until))
             };
             if answer.quiet || Instant::now() >= deadline {
                 break answer;
@@ -192,14 +186,14 @@ impl NetWatch {
                 _ = wake.changed() => {}
             }
         };
-        crate::debug!("net.quiet", tab = self.tab, quiet = answer.quiet, inflight = answer.inflight, since_ms = answer.since_last.as_millis());
+        crate::debug!("net.quiet", quiet = answer.quiet, inflight = answer.inflight, since_ms = answer.since_last.as_millis());
         let done = match disarm {
             NetQuietDisarm::Never => false,
             NetQuietDisarm::IfIdle => answer.inflight == 0,
             NetQuietDisarm::Always => true,
         };
         if done {
-            self.disarm();
+            self.state.lock().unwrap().armed_until = None;
         }
         Some(answer)
     }
@@ -215,6 +209,7 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const NOW: Duration = Duration::ZERO;
 
     fn activity(last: Instant) -> Activity {
         Activity { inflight: HashMap::new(), last }
@@ -258,22 +253,26 @@ mod tests {
     fn watch() -> (Arc<NetWatch>, Arc<Mutex<Vec<String>>>) {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let log = sent.clone();
-        let post: Post = Arc::new(move |method, _, session| log.lock().unwrap().push(format!("{method} {session}")));
-        (NetWatch::new(1, "S", post), sent)
+        let post: Post = Arc::new(move |method, params, session| log.lock().unwrap().push(format!("{method} {session} {params}")));
+        let watch = NetWatch::new(post);
+        watch.attached("S");
+        (watch, sent)
     }
 
-    fn commit(watch: &Arc<NetWatch>) {
-        watch.handle(&event("Page.frameNavigated", json!({ "frame": { "id": "T" } }), None));
+    fn commit(watch: &NetWatch) {
+        assert!(watch.seen(&event("Page.frameNavigated", json!({ "frame": { "id": "T" } }), None)));
     }
+
+    const ENABLE: &str = r#"{"maxTotalBufferSize":0,"maxResourceBufferSize":0,"maxPostDataSize":0}"#;
 
     #[tokio::test]
     async fn counts_from_a_commit_and_wakes_when_the_last_request_finishes() {
         let (watch, sent) = watch();
-        assert_eq!(*sent.lock().unwrap(), ["Network.enable S"], "enabled before the first navigation");
+        assert_eq!(*sent.lock().unwrap(), [format!("Network.enable S {ENABLE}")], "enabled before the first navigation");
         assert!(watch.quiet(120 * MS, 120 * MS, NetQuietDisarm::Never).await.is_none(), "nothing committed yet");
         commit(&watch);
-        watch.handle(&event("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Fetch" }), None));
-        watch.handle(&event("Network.requestWillBeSent", json!({ "requestId": "2", "type": "Image" }), None));
+        assert!(!watch.seen(&event("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Fetch" }), None)));
+        watch.seen(&event("Network.requestWillBeSent", json!({ "requestId": "2", "type": "Image" }), None));
         let busy = watch.quiet(50 * MS, 80 * MS, NetQuietDisarm::Never).await.unwrap();
         assert_eq!((busy.quiet, busy.inflight), (false, 1));
 
@@ -283,41 +282,53 @@ mod tests {
         });
         tokio::time::sleep(30 * MS).await;
         let started = Instant::now();
-        watch.handle(&event("Network.loadingFinished", json!({ "requestId": "1" }), None));
+        watch.seen(&event("Network.loadingFinished", json!({ "requestId": "1" }), None));
         let answer = waiting.await.unwrap().unwrap();
         assert!(answer.quiet && answer.inflight == 0, "{answer:?}");
         assert!(started.elapsed() < 500 * MS, "woken by the finish, not the 1 s staleness");
-        assert!(watch.quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::Never).await.is_none(), "an idle answer disarms");
+        assert!(watch.quiet(NOW, NOW, NetQuietDisarm::Never).await.is_none(), "an idle answer disarms");
         assert_eq!(sent.lock().unwrap().len(), 1, "Network stays enabled");
     }
 
     #[tokio::test]
     async fn covers_iframes_and_stays_armed_while_busy_unless_told_to_stop() {
         let (watch, sent) = watch();
-        watch.handle(&event("Target.attachedToTarget", json!({ "sessionId": "C1", "targetInfo": { "type": "iframe" } }), None));
-        watch.handle(&event("Target.attachedToTarget", json!({ "sessionId": "W1", "targetInfo": { "type": "worker" } }), None));
-        watch.handle(&event("Target.attachedToTarget", json!({ "sessionId": "C2", "targetInfo": { "type": "iframe" } }), Some("C1")));
-        assert_eq!(*sent.lock().unwrap(), ["Network.enable S", "Network.enable C1", "Network.enable C2"]);
+        watch.seen(&event("Target.attachedToTarget", json!({ "sessionId": "C1", "targetInfo": { "type": "iframe" } }), None));
+        watch.seen(&event("Target.attachedToTarget", json!({ "sessionId": "W1", "targetInfo": { "type": "worker" } }), None));
+        watch.seen(&event("Target.attachedToTarget", json!({ "sessionId": "C2", "targetInfo": { "type": "iframe" } }), Some("C1")));
+        let sessions: Vec<String> = sent.lock().unwrap().iter().map(|line| line.split(' ').nth(1).unwrap().to_string()).collect();
+        assert_eq!(sessions, ["S", "C1", "C2"]);
         commit(&watch);
-        watch.handle(&event("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Script" }), Some("C2")));
-        watch.handle(&event("Network.loadingFinished", json!({ "requestId": "1" }), None));
-        let busy = watch.quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::IfIdle).await.unwrap();
+        watch.seen(&event("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Script" }), Some("C2")));
+        watch.seen(&event("Network.loadingFinished", json!({ "requestId": "1" }), None));
+        let busy = watch.quiet(NOW, NOW, NetQuietDisarm::IfIdle).await.unwrap();
         assert_eq!(busy.inflight, 1, "the same id on another session is another request");
-        assert!(watch.quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::Always).await.is_some(), "a busy answer doesn't disarm on IfIdle");
-        assert!(watch.quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::Never).await.is_none());
+        assert!(watch.quiet(NOW, NOW, NetQuietDisarm::Always).await.is_some(), "a busy answer doesn't disarm on IfIdle");
+        assert!(watch.quiet(NOW, NOW, NetQuietDisarm::Never).await.is_none());
         commit(&watch);
-        assert_eq!(watch.quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::Never).await.unwrap().inflight, 0, "the next document counts afresh");
+        assert_eq!(watch.quiet(NOW, NOW, NetQuietDisarm::Never).await.unwrap().inflight, 0, "the next document counts afresh");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn stops_counting_five_seconds_after_the_commit() {
         let (watch, _) = watch();
         commit(&watch);
-        tokio::time::sleep(ARM - MS).await;
-        commit(&watch);
-        tokio::time::sleep(2 * MS).await;
-        assert!(watch.state.lock().unwrap().armed, "the first window's expiry leaves the second alone");
-        tokio::time::sleep(ARM).await;
-        assert!(watch.quiet(Duration::ZERO, Duration::ZERO, NetQuietDisarm::Never).await.is_none());
+        watch.state.lock().unwrap().armed_until = Some(Instant::now() + 20 * MS);
+        assert!(watch.quiet(NOW, NOW, NetQuietDisarm::Never).await.is_some());
+        tokio::time::sleep(30 * MS).await;
+        assert!(watch.quiet(NOW, NOW, NetQuietDisarm::Never).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_capture_gets_network_events_and_leaves_network_enabled_when_it_ends() {
+        let (watch, sent) = watch();
+        let request = event("Network.requestWillBeSent", json!({ "requestId": "1", "type": "Fetch" }), None);
+        assert!(!watch.seen(&request), "kept off the tab's stream");
+        assert!(watch.seen(&event("Page.loadEventFired", json!({}), None)));
+        watch.capture_started();
+        assert!(watch.seen(&request), "a capture reads them there");
+        watch.capture_ended();
+        assert!(!watch.seen(&request));
+        assert_eq!(*sent.lock().unwrap(), [format!("Network.enable S {ENABLE}"), format!("Network.enable S {ENABLE}")]);
     }
 }

@@ -35,7 +35,8 @@ struct Fixtures {
     url: String,
 }
 
-/// Serves tests/fixtures on 127.0.0.1; /file.bin is a download; other paths echo their query, /slow after `ms`.
+/// Serves tests/fixtures on 127.0.0.1; /file.bin is a download; /api answers JSON; other paths echo their query, /slow
+/// after `ms`.
 async fn fixtures() -> Fixtures {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -56,6 +57,8 @@ async fn fixtures() -> Fixtures {
                 }
                 let (headers, body) = if name == "file.bin" {
                     ("Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"file.bin\"\r\n".to_string(), vec![7u8; 4096])
+                } else if name == "api" {
+                    ("Content-Type: application/json\r\n".to_string(), br#"{"items":["first","second"]}"#.to_vec())
                 } else if let Ok(body) = std::fs::read(dir.join(name)).map_err(|_| ()).and_then(|b| if name.contains('/') { Err(()) } else { Ok(b) }) {
                     ("Content-Type: text/html; charset=utf-8\r\n".to_string(), body)
                 } else {
@@ -242,6 +245,7 @@ async fn lists_the_tools_and_instructions() {
             "upload",
             "webmcp",
             "screenshot",
+            "network",
             "tabs",
             "close"
         ]
@@ -409,8 +413,34 @@ async fn a_snapshot_after_navigating_waits_for_the_requests_the_page_renders_fro
     let snapshot = server.ok("snapshot", json!({ "tab": 1 }), A).await;
     assert!(snapshot.contains("link \"Late result\""), "the next document's requests count too:\n{snapshot}");
     let log = server.log.lock().unwrap().clone();
-    assert!(log.contains("net.quiet tab=1 quiet=true"), "the settle used the network signal:\n{log}");
+    assert!(log.contains("net.quiet quiet=true"), "the settle used the network signal:\n{log}");
     assert!(!log.contains("net.command-failed"), "{log}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn captures_a_tabs_traffic_with_credentials_redacted_and_still_settles_after() {
+    let Some(_serial) = serial().await else { return };
+    let fixtures = fixtures().await;
+    let server = Server::start(&[("AGENT_BROWSER_DEBUG", "1")]).await;
+    server.ok("navigate", json!({ "url": format!("{}/form.html", fixtures.url) }), A).await;
+    let started = server.call("network", json!({ "tab": 1, "action": "start" }), A).await;
+    assert!(!started.error && started.structured["active"] == true, "{}", started.text);
+    let fetched = "fetch('/api', { headers: { Authorization: 'Bearer s3cr3t-token-value' } }).then((response) => response.json())";
+    assert!(server.ok("eval", json!({ "tab": 1, "expression": fetched }), A).await.contains("second"));
+    let stopped = server.call("network", json!({ "tab": 1, "action": "stop" }), A).await;
+    assert!(!stopped.error, "{}", stopped.text);
+    let exchanges = stopped.structured["exchanges"].as_array().unwrap_or_else(|| panic!("{}", stopped.text));
+    let api = exchanges.iter().find(|e| e["request"]["url"].as_str().is_some_and(|url| url.ends_with("/api"))).unwrap_or_else(|| panic!("{}", stopped.text));
+    assert_eq!(api["response"]["status"], 200, "{api}");
+    assert!(api["response"]["body"]["text"].as_str().unwrap_or_default().contains("second"), "the body was buffered for the capture: {api}");
+    assert!(!stopped.text.contains("s3cr3t"), "{}", stopped.text);
+    assert!(api["request"]["headers"].to_string().contains("[redacted]"), "{api}");
+
+    server.ok("navigate", json!({ "tab": 1, "url": format!("{}/late.html", fixtures.url) }), A).await;
+    let snapshot = server.ok("snapshot", json!({ "tab": 1 }), A).await;
+    assert!(snapshot.contains("link \"Late result\""), "the end of the capture left Network on: {snapshot}");
+    assert!(server.log.lock().unwrap().contains("net.quiet quiet=true"));
     server.stop().await;
 }
 

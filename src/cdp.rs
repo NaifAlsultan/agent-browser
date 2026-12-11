@@ -1,6 +1,6 @@
 //! Chrome's DevTools pipe: NUL-delimited JSON on fds 3 (commands) and 4 (replies and events). Events of a tab's
 //! session, and of the child sessions (out-of-process iframes, workers) auto-attached under it, go to that tab's
-//! stream; browser-level events go to `browser_events`.
+//! stream, after its `NetWatch` reads them; browser-level events go to `browser_events`.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -12,22 +12,30 @@ use browse_cdp::{CdpError, CdpEvent};
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, oneshot};
 
+use crate::net::NetWatch;
+
 #[derive(Debug, Clone)]
 pub struct BrowserEvent {
     pub method: String,
     pub params: Value,
 }
 
+#[derive(Clone)]
+struct Tab {
+    events: broadcast::Sender<CdpEvent>,
+    net: Arc<NetWatch>,
+}
+
 struct Route {
     root: String,
-    events: broadcast::Sender<CdpEvent>,
+    tab: Tab,
 }
 
 #[derive(Default)]
 struct Routes {
     sessions: HashMap<String, Route>,
     /// Targets being attached, whose session isn't known yet.
-    targets: HashMap<String, broadcast::Sender<CdpEvent>>,
+    targets: HashMap<String, Tab>,
 }
 
 type Reply = oneshot::Sender<Result<Value, CdpError>>;
@@ -140,11 +148,11 @@ impl Connection {
             Some(session) => {
                 let mut routes = self.routes.lock().unwrap();
                 let Some(route) = routes.sessions.get(session) else { return };
-                let events = route.events.clone();
+                let tab = route.tab.clone();
                 let root = route.root.clone();
                 match (method, &child) {
                     ("Target.attachedToTarget", Some(child)) => {
-                        routes.sessions.insert(child.clone(), Route { root: root.clone(), events: events.clone() });
+                        routes.sessions.insert(child.clone(), Route { root: root.clone(), tab: tab.clone() });
                     }
                     ("Target.detachedFromTarget", Some(child)) => {
                         routes.sessions.remove(child);
@@ -153,7 +161,10 @@ impl Connection {
                 }
                 drop(routes);
                 let session_id = (session != root).then(|| session.to_string());
-                let _ = events.send(CdpEvent { method: method.to_string(), params, session_id });
+                let event = CdpEvent { method: method.to_string(), params, session_id };
+                if tab.net.seen(&event) {
+                    let _ = tab.events.send(event);
+                }
             }
             None => {
                 {
@@ -161,8 +172,8 @@ impl Connection {
                     match (method, &child) {
                         ("Target.attachedToTarget", Some(child)) => {
                             let target = params["targetInfo"]["targetId"].as_str().unwrap_or_default();
-                            if let Some(events) = routes.targets.remove(target) {
-                                routes.sessions.insert(child.clone(), Route { root: child.clone(), events });
+                            if let Some(tab) = routes.targets.remove(target) {
+                                routes.sessions.insert(child.clone(), Route { root: child.clone(), tab });
                             }
                         }
                         ("Target.detachedFromTarget", Some(child)) => {
@@ -178,9 +189,10 @@ impl Connection {
         }
     }
 
-    /// Routes the events of the session `target` is about to be attached on (and its children) to `events`.
-    pub fn expect_target(&self, target: &str, events: broadcast::Sender<CdpEvent>) {
-        self.routes.lock().unwrap().targets.insert(target.to_string(), events);
+    /// Routes the events of the session `target` is about to be attached on (and its children) through `net` to
+    /// `events`.
+    pub fn expect_target(&self, target: &str, events: broadcast::Sender<CdpEvent>, net: Arc<NetWatch>) {
+        self.routes.lock().unwrap().targets.insert(target.to_string(), Tab { events, net });
     }
 
     /// Stops routing a tab's sessions, which closes its event stream once nothing else holds it.
@@ -272,7 +284,10 @@ mod tests {
     async fn replies_routes_and_fails_pending_calls_when_chrome_exits() {
         let (connection, mut browser, mut peer) = Peer::start();
         let (tab_events, mut tab) = broadcast::channel(16);
-        connection.expect_target("T1", tab_events);
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let log = posted.clone();
+        let net = NetWatch::new(Arc::new(move |method, _, session| log.lock().unwrap().push(format!("{method} {session}"))));
+        connection.expect_target("T1", tab_events, net);
         let sending = tokio::spawn({
             let connection = connection.clone();
             async move { connection.send("Page.enable", Value::Null, Some("S1")).await }
@@ -288,6 +303,7 @@ mod tests {
         peer.write(json!({ "method": "Target.attachedToTarget", "params": { "sessionId": "S1", "targetInfo": { "targetId": "T1", "type": "page" } } }));
         peer.write(json!({ "method": "Page.loadEventFired", "params": {}, "sessionId": "S1" }));
         peer.write(json!({ "method": "Target.attachedToTarget", "params": { "sessionId": "C1", "targetInfo": { "targetId": "F1", "type": "iframe" } }, "sessionId": "S1" }));
+        peer.write(json!({ "method": "Network.requestWillBeSent", "params": { "requestId": "1" }, "sessionId": "S1" }));
         peer.write(json!({ "method": "Page.frameNavigated", "params": {}, "sessionId": "C1" }));
         peer.write(json!({ "method": "Page.loadEventFired", "params": {}, "sessionId": "OTHER" }));
         peer.write(json!({ "id": command["id"], "result": { "ok": true } }));
@@ -298,7 +314,8 @@ mod tests {
         let attached = tab.recv().await.unwrap();
         assert_eq!((attached.method.as_str(), attached.session_id), ("Target.attachedToTarget", None));
         let child = tab.recv().await.unwrap();
-        assert_eq!((child.method.as_str(), child.session_id.as_deref()), ("Page.frameNavigated", Some("C1")));
+        assert_eq!((child.method.as_str(), child.session_id.as_deref()), ("Page.frameNavigated", Some("C1")), "Network events stay off the stream");
+        assert_eq!(*posted.lock().unwrap(), ["Network.enable C1"], "an iframe gets Network enabled");
 
         let hanging = tokio::spawn({
             let connection = connection.clone();

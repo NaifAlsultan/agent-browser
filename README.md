@@ -36,6 +36,7 @@ Measured with Chrome 157 and a GPU. Without a GPU, some of these pages flag the 
 | `upload` | Set a file input's files, from paths on disk or inline data |
 | `webmcp` | Use the tools a site offers agents through WebMCP |
 | `screenshot` | The viewport, the full page or an element, returned or saved to a file |
+| `network` | Capture a tab's requests and responses, with credentials redacted |
 | `tabs` | List, open and close tabs |
 | `close` | Close the session's browser and delete its profile |
 

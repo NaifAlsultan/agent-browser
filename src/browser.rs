@@ -177,8 +177,9 @@ impl AgentBrowser {
 
     async fn register(&self, target: &str, opener: Option<TabId>, url: &str) -> Result<TabId> {
         let inner = &self.0;
-        let (events, watched) = broadcast::channel(4096);
-        inner.connection.expect_target(target, events.clone());
+        let (events, _) = broadcast::channel(4096);
+        let net = NetWatch::new(post(&inner.connection));
+        inner.connection.expect_target(target, events.clone(), net.clone());
         let attached = match inner.connection.send("Target.attachToTarget", json!({ "targetId": target, "flatten": true }), None).await {
             Ok(attached) => attached,
             Err(error) => {
@@ -187,11 +188,10 @@ impl AgentBrowser {
             }
         };
         let session = attached["sessionId"].as_str().context("attachToTarget returned no session")?.to_string();
+        net.attached(&session);
         let mut tabs = inner.tabs.lock().unwrap();
         let id = tabs.next;
         tabs.next += 1;
-        let net = NetWatch::new(id, &session, post(&inner.connection));
-        tokio::spawn(net.clone().follow(watched));
         let cdp = Arc::new(TabCdp {
             browser: Arc::downgrade(inner),
             connection: inner.connection.clone(),
@@ -314,12 +314,14 @@ async fn follow(browser: Weak<Inner>, mut events: broadcast::Receiver<BrowserEve
     }
 }
 
+/// Posts from the pipe's reader thread too, so failures are logged on the runtime it was made on.
 fn post(connection: &Arc<Connection>) -> crate::net::Post {
     let connection = Arc::downgrade(connection);
+    let runtime = tokio::runtime::Handle::current();
     Arc::new(move |method, params, session| {
         let Some(connection) = connection.upgrade() else { return };
         let answer = connection.post(method, params, Some(session));
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let failed = match answer {
                 Ok(answer) => answer.await.unwrap_or(Err(CdpError::Disconnected)).err(),
                 Err(error) => Some(error),
@@ -465,6 +467,13 @@ impl Cdp for TabCdp {
                 browser.close_target(tab).await.map_err(protocol)?;
                 return Ok(json!({ "success": true }));
             }
+            // A network capture enables Network with bodies buffered, and disables it when it stops: Network stays on
+            // for the tab's quiet signal, buffering nothing again.
+            "Network.enable" if session_id.is_none() => self.net.capture_started(),
+            "Network.disable" if session_id.is_none() => {
+                self.net.capture_ended();
+                return Ok(json!({}));
+            }
             "Page.close" => {
                 if let Some(session) = session_id {
                     return Err(CdpError::Protocol(format!("Page.close needs the tab's own page session, not child session {session}")));
@@ -481,6 +490,9 @@ impl Cdp for TabCdp {
     }
 
     async fn network_quiet(&self, quiet: Duration, max: Duration, disarm: NetQuietDisarm) -> Result<Option<NetQuiet>, CdpError> {
+        if !self.browser()?.0.tabs.lock().unwrap().live.contains_key(&self.tab) {
+            return Err(CdpError::TargetClosed);
+        }
         Ok(self.net.quiet(quiet, max, disarm).await)
     }
 

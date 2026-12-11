@@ -45,9 +45,9 @@ breaking one, or a goal seems to block something useful, stop and ask the user. 
 6. **The server runs no agent-written code.** There's no `execute`, no `browse-script` and no QuickJS/`rquickjs`. `eval`
    runs inside the page, in Chrome. Don't bring `execute` back unless the user asks.
 7. **One small tool surface, the same for every client:** the page tools (navigate, snapshot, click, fill, type,
-   press, select, hover, drag, scroll, eval, wait_for, dialog, upload, webmcp), `screenshot`, and our `tabs` and
-   `close`.
-   - Not offered: pdf, emulate, screenshot_diff, network, console, recording, handoff, demonstrate, status,
+   press, select, hover, drag, scroll, eval, wait_for, dialog, upload, webmcp), `screenshot`, `network`, and our
+   `tabs` and `close`.
+   - Not offered: pdf, emulate, screenshot_diff, console, recording, handoff, demonstrate, status,
      settings and execute. A call to one fails with a clear message that doesn't point at another removed tool
      (`NOT_OFFERED` in `src/tools.rs`).
    - No arguments that only mean something in browse's extension (tab groups, `allowedOrigins`, `readOnly`,
@@ -96,6 +96,7 @@ the current ones was tested this way:
 | Startup-tab swap (`src/browser.rs`) | `--disable-blink-features=AutomationControlled` shows an infobar on Chrome's first tab and makes its viewport 56 px shorter |
 | `--keep-alive-for-test` (`src/chrome.rs`) | Without it, Chrome quits about 50 ms after its last tab closes, which takes the session's cookies with it. It's a test switch, so check that it still works after a Chrome update |
 | Waiting for Chrome to exit after `Browser.close` with a saved profile (`src/browser.rs`) | Signalling its process group right away loses the cookies and storage it hadn't written to disk yet; the saved-profile integration test catches it |
+| `Network` enabled for a tab's whole life (`src/net.rs`) | Enabled once a navigation has started, Chrome reports only the browser's own requests (the document, the favicon), not the page's: the snapshot settle then misses its fetches. The integration test that navigates to `late.html` twice catches it |
 | `Page.bringToFront` on the tab in use (`src/browser.rs`) | Chrome doesn't paint background tabs, so screenshots of them stall for up to 15 s and their window geometry is wrong |
 
 Going back and forward needs no workaround: an integration test covers returning to a cached page with a cross-site
@@ -109,7 +110,8 @@ you do add one, prove it the same way and say so in your report.
   Every local edit is marked `agent-browser:` (`//` in Rust and JS, `#` in TOML):
   `grep -rn "agent-browser:" vendor/browse`.
 - `src/`: our binary. `cdp.rs` (the pipe), `browser.rs` (implements `browse_core::Browser`, with a
-  `browse_cdp::CdpTabDriver` per tab), `chrome.rs`, `xvfb.rs`,
+  `browse_cdp::CdpTabDriver` per tab), `net.rs` (each tab's requests: the snapshot settle's network-quiet signal,
+  and Network events passed on only while a `network` capture runs), `chrome.rs`, `xvfb.rs`,
   `sessions.rs`, `profiles.rs` (saved profiles, their lock and `login`), `mcp.rs`, `tools.rs` (the registry, removed tools, our descriptions and `tabs`), `instructions.md`.
 - `tests/integration.rs`: through the MCP binary with real Chrome on Xvfb, against `tests/fixtures/`.
 - `examples/detection.rs` (the detection gate) and `examples/mcp_call.rs` (call tools by hand). Both run another

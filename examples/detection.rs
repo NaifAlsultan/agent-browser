@@ -1,6 +1,7 @@
 //! Visits public bot-detection pages through agent-browser, as a person would glance at them, and saves what they
 //! report plus a full-page screenshot of each. In the dev shell:
-//!   cargo run --release --example detection -- <out-dir>
+//!   cargo run --release --example detection -- <out-dir> [--network]
+//! --network visits them with a network capture running on the tab.
 
 mod support;
 
@@ -14,6 +15,12 @@ fn main() {
     let session = "detection";
     let mut results = Vec::new();
     let mut tab: Option<i64> = None;
+    if std::env::args().skip(2).any(|arg| arg == "--network") {
+        let opened = client.call("tabs", json!({ "action": "new" }), session);
+        tab = serde_json::from_str::<Value>(&opened.text).ok().and_then(|v| v["tab"].as_i64());
+        let started = client.call("network", json!({ "tab": tab, "action": "start" }), session);
+        assert!(!started.error, "{}", started.text);
+    }
     for (name, url, settle_ms, read) in SITES {
         let started = std::time::Instant::now();
         let mut navigate = json!({ "url": url, "timeout": 60_000 });
