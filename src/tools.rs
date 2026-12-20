@@ -41,7 +41,7 @@ pub fn registry() -> Vec<Arc<dyn Tool>> {
             "navigate" => Arc::new(Adjusted { inner: tool, description: Some(NAVIGATE), refused: TAB_OPTIONS, parameters: &[] }),
             "screenshot" => Arc::new(Adjusted { inner: tool, description: Some(SCREENSHOT), refused: &[], parameters: &[("path", SCREENSHOT_PATH)] }),
             "upload" => Arc::new(Adjusted { inner: tool, description: Some(UPLOAD), refused: &[], parameters: &[] }),
-            "network" => Arc::new(Adjusted { inner: tool, description: Some(NETWORK), refused: &[], parameters: &[] }),
+            "network" => Arc::new(Adjusted { inner: tool, description: Some(NETWORK), refused: &[], parameters: &[("bodies", NETWORK_BODIES)] }),
             _ => tool,
         });
     }
@@ -112,6 +112,11 @@ impl Tool for Adjusted {
                 }
             }
         }
+        if let Some(properties) = spec.output_schema.as_mut().and_then(|schema| schema.get_mut("properties")).and_then(Value::as_object_mut) {
+            for key in self.refused {
+                properties.remove(*key);
+            }
+        }
         spec
     }
 
@@ -131,6 +136,8 @@ const SCREENSHOT: &str = "Capture the tab as an image: the viewport (default), t
 const UPLOAD: &str = "Set the files of a file input (input[type=file], or its label) without opening the file chooser. It also accepts a button or element that opens a file chooser: it is clicked, then the files are set on the input the chooser would fill. files are absolute paths on this machine, or inline { name, data } objects whose data is the file's bytes as base64. Chrome reads paths straight from disk (no size limit, real input and change events). Inline files are copied in and fit about 10 MB per call, and mixing them with paths copies the paths in too (at most 50 MB per call). The reply's via says whether Chrome read them from disk (paths) or they were copied in (copy).";
 
 const NETWORK: &str = "Capture a tab's network traffic. One capture per tab. start begins capturing (filters optional); status returns counters only; stop ends it and returns every exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they can't be checked for credentials. If the tab closes, the capture ends and the next stop still returns what it captured, with endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all cookie values, secret-named query/fragment/JSON/form fields, token-like path segments, and known values where they reappear in URLs, headers and JSON bodies (inside JSON bodies a value under 16 characters is matched only if it came from a password or one-time-code field, or from a secret-named URL query or fragment field and is at least 8 characters). A capture ends itself after maxDurationMs.";
+
+const NETWORK_BODIES: &str = "start: capture request and response bodies (default true).";
 
 const SCREENSHOT_PATH: &str = "Save here instead of returning the image: an absolute path. Missing folders are created, and an existing file is replaced.";
 

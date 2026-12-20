@@ -127,6 +127,8 @@ pub struct TabPage {
     pub file_chooser: Arc<tokio::sync::Mutex<()>>,
     /// The main document a snapshot last settled on (settle.rs): later snapshots of it don't wait again.
     pub(crate) settled: Mutex<Option<u64>>,
+    /// The main document generation that already attempted the one-shot extended hidden-shell wake.
+    pub(crate) hidden_wake_attempted: Mutex<Option<u64>>,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -172,6 +174,7 @@ impl TabPage {
             input: tokio::sync::Mutex::new(crate::human::InputState::default()),
             file_chooser: Arc::new(tokio::sync::Mutex::new(())),
             settled: Mutex::new(None),
+            hidden_wake_attempted: Mutex::new(None),
             pump,
         });
         let frames = driver.frames().await.map_err(driver_error)?;
@@ -603,6 +606,45 @@ impl TabPage {
         }
     }
 
+    /// Calls a helper method once without retrying across document generations. Returns `StaleContext` if the frame's
+    /// generation no longer matches `expected_generation` or if the driver call goes stale.
+    pub(crate) async fn call_value_for_generation(
+        &self,
+        frame: &str,
+        expected_generation: Option<u64>,
+        method: &str,
+        args: Vec<Arg>,
+    ) -> Result<Value> {
+        if self.frame(frame).map(|f| f.generation) != expected_generation {
+            return Err(anyhow::Error::new(StaleContext));
+        }
+        let helpers = self.helpers(frame).await?;
+        if expected_generation.is_some_and(|expected| helpers.document.0 != expected)
+            || self.frame(frame).map(|f| f.generation) != expected_generation
+        {
+            return Err(anyhow::Error::new(StaleContext));
+        }
+        let (encoded_args, declaration) = encode_call(method, &args);
+        let result = self
+            .guard_dialog(self.shared.driver.call(
+                &Receiver::Ref(helpers.clone()),
+                &declaration,
+                &encoded_args,
+                CallOptions { returns: Returns::Json, await_promise: true, user_activation: false },
+            ))
+            .await;
+        match result {
+            Err(error) if is_stale(&error) => {
+                self.forget_world(frame, helpers.document);
+                Err(anyhow::Error::new(StaleContext))
+            }
+            Err(error) => Err(error),
+            Ok(Err(err)) => bail!("{}", err.message),
+            Ok(Ok(Evaluated::Json(value))) => Ok(value),
+            Ok(Ok(_)) => Ok(Value::Null),
+        }
+    }
+
     pub async fn call_element(
         &self,
         element: &Element,
@@ -668,8 +710,11 @@ impl TabPage {
         while frame != main {
             let owner = self.frame_owner(&frame).await?;
             let offset = self.call_element(&owner, "frameOffset", vec![], false).await?;
-            point.x += offset["x"].as_f64().unwrap_or(0.0);
-            point.y += offset["y"].as_f64().unwrap_or(0.0);
+            // A transformed iframe (a checkout overlay scaling in) draws its content scaled.
+            let scale_x = offset["scaleX"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+            let scale_y = offset["scaleY"].as_f64().filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+            point.x = offset["x"].as_f64().unwrap_or(0.0) + point.x * scale_x;
+            point.y = offset["y"].as_f64().unwrap_or(0.0) + point.y * scale_y;
             frame = owner.frame.clone();
             chain.push((owner, point));
             if chain.len() > 16 {
@@ -701,7 +746,8 @@ impl TabPage {
             browse_core::bail_user!("the element has no visible size");
         }
         let (origin, _) = self.offset_to_page(element, crate::human::Point { x, y }).await?;
-        Ok((origin.x, origin.y, width, height))
+        let (corner, _) = self.offset_to_page(element, crate::human::Point { x: x + width, y: y + height }).await?;
+        Ok((origin.x, origin.y, corner.x - origin.x, corner.y - origin.y))
     }
 
     pub async fn adopt_main_world(&self, element: &Element) -> Result<RemoteRef> {

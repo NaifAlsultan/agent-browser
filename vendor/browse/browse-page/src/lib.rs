@@ -25,12 +25,20 @@ mod upload;
 mod webmcp;
 
 pub use page::{Element, TabPage};
+pub use scripts::{helpers as helpers_source, install_injected as install_injected_source, parse_install_injected_frame_seq};
 pub use tools::tools;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use browse_core::{TabId, ToolContext};
+
+/// The relay inherits WAYLAND_DISPLAY when it starts in a Wayland session.
+pub fn wayland_session() -> bool {
+    false // agent-browser: Chrome runs on Xvfb, whatever display the server inherits
+}
+
+pub const WAYLAND_FRAME_HINT: &str = "Wayland may pause frames on inactive workspaces. Move the browser to a visible workspace or use Hyprland's render_unfocused window rule.";
 
 /// For other crates (screenshots with ref labels, element screenshots): the tab page and an element for a snapshot
 /// ref (of the tab's latest snapshot) or selector, resolved exactly as the page tools resolve it.

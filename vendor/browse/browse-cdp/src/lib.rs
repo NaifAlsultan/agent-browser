@@ -18,6 +18,7 @@ mod network;
 mod pdf;
 mod raster;
 mod screencast;
+mod ua;
 pub mod wire;
 
 pub use wire::{Cdp, CdpError, CdpEvent, DEBUGGER_REATTACHED};
@@ -66,6 +67,11 @@ pub(crate) struct DriverState {
     pub(crate) isolated_worlds: HashMap<(FrameId, DocumentId), i64>,
     /// Active CDP session scope that opened the current JS dialog.
     pub(crate) dialog_scope: Option<String>,
+    /// Whether a JS dialog is currently open (distinct from `dialog_scope`, which is `None` for root-tab dialogs).
+    pub(crate) dialog_open: bool,
+    /// Incremented whenever a JS dialog opens, debugger reattaches, or a button release commits so late `Down` acks
+    /// never restore cleared buttons.
+    pub(crate) button_generation: u64,
     /// Pressed mouse buttons bitmask for CDP `Input.dispatchMouseEvent`.
     pub(crate) buttons: i64,
     /// Captured HTML5 drag payload from `Input.dragIntercepted`.
@@ -146,11 +152,12 @@ impl Shared {
     pub(crate) async fn ensure_page_enabled(&self) -> DriverResult<()> {
         self.page_init
             .get_or_try_init(|| async {
-                // Sent together: the session runs them in order, so setup costs two round trips instead of five.
+                // Sent together: the session runs them in order, so setup costs two round trips instead of four.
                 // Auto-attach still waits for the frame tree, so the tree never overwrites an attached child's session.
+                // Focus emulation is intentionally not enabled here: forcing it on a hidden/background tab leaves
+                // `document.hidden && document.hasFocus()` true (the relay enables it only on active tabs).
                 let enable = self.cdp.send("Page.enable", json!({}), None);
                 let lifecycle = self.cdp.send("Page.setLifecycleEventsEnabled", json!({ "enabled": true }), None);
-                let focus = self.cdp.send("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }), None);
                 let frames = async {
                     let tree = self
                         .cdp
@@ -169,7 +176,7 @@ impl Shared {
                         .await;
                     Ok::<_, DriverError>(())
                 };
-                let (enabled, _, _, frames) = tokio::join!(enable, lifecycle, focus, frames);
+                let (enabled, _, frames) = tokio::join!(enable, lifecycle, frames);
                 enabled.map_err(map_cdp_error)?;
                 frames
             })
@@ -560,11 +567,21 @@ impl Shared {
                     default_prompt: str_of(params, "defaultPrompt"),
                     url: str_of(params, "url"),
                 };
-                self.state.lock().unwrap().dialog_scope = session;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.dialog_scope = session;
+                    st.dialog_open = true;
+                    st.button_generation = st.button_generation.wrapping_add(1);
+                    // A modal JS dialog interrupts pointer press state in Chromium.
+                    st.buttons = 0;
+                }
                 self.emit(PageEvent::DialogOpened(dialog));
             }
             "Page.javascriptDialogClosed" => {
-                self.state.lock().unwrap().dialog_scope = None;
+                let mut st = self.state.lock().unwrap();
+                st.dialog_scope = None;
+                st.dialog_open = false;
+                drop(st);
                 let accepted = params["result"].as_bool().unwrap_or(false);
                 self.emit(PageEvent::DialogClosed { accepted });
             }
@@ -632,6 +649,9 @@ impl Shared {
                     st.sessions.clear();
                     st.ready_sessions.clear();
                     st.dialog_scope = None;
+                    st.dialog_open = false;
+                    st.button_generation = st.button_generation.wrapping_add(1);
+                    st.buttons = 0;
                     st.file_chooser = None;
                     st.drag_data = None;
                     let ids: Vec<FrameId> = st.frames.values().filter(|e| e.session.is_some()).map(|e| e.frame.id.clone()).collect();
@@ -974,6 +994,8 @@ impl TabDriver for CdpTabDriver {
         self.take_file_chooser_inner(timeout).await
     }
 
+    fn flushes_move_on_down(&self) -> bool { true }
+
     async fn pointer(&self, event: PointerEvent) -> DriverResult<()> {
         self.dispatch_pointer(event).await
     }
@@ -1009,7 +1031,9 @@ impl TabDriver for CdpTabDriver {
         let answered = self.shared.cdp.send("Page.handleJavaScriptDialog", params, scope.as_deref()).await;
         let no_dialog = matches!(&answered, Err(CdpError::Protocol(message)) if message.contains("No dialog is showing"));
         if answered.is_ok() || no_dialog {
-            self.shared.state.lock().unwrap().dialog_scope = None;
+            let mut st = self.shared.state.lock().unwrap();
+            st.dialog_scope = None;
+            st.dialog_open = false;
         }
         if no_dialog {
             return Err(DriverError::NoDialog);
@@ -1109,7 +1133,7 @@ impl TabDriver for CdpTabDriver {
                     .cdp
                     .send(
                         "Emulation.setUserAgentOverride",
-                        json!({ "userAgent": agent.unwrap_or_default() }),
+                        crate::ua::user_agent_override_params(agent.as_deref()),
                         None,
                     )
                     .await
@@ -1312,18 +1336,19 @@ mod tests {
         let frames = tokio::spawn(async move { driver.frames().await });
         let sent = || cdp.sent.lock().unwrap().clone();
         for _ in 0..100 {
-            if sent().len() >= 4 {
+            if sent().len() >= 3 {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        // Nothing has answered yet, and four of the five are already out.
-        assert_eq!(sent(), ["Page.enable", "Page.setLifecycleEventsEnabled", "Emulation.setFocusEmulationEnabled", "Page.getFrameTree"]);
+        // Nothing has answered yet, and three of the four are already out (no unconditional focus emulation).
+        assert_eq!(sent(), ["Page.enable", "Page.setLifecycleEventsEnabled", "Page.getFrameTree"]);
         cdp.gate.send_replace(true);
         let frames = frames.await.unwrap().unwrap();
         assert_eq!(frames.iter().map(|f| f.id.to_string()).collect::<Vec<_>>(), ["main"]);
         assert_eq!(sent().last().map(String::as_str), Some("Target.setAutoAttach"));
-        assert_eq!(sent().len(), 5);
+        assert_eq!(sent().len(), 4);
+        assert!(!sent().iter().any(|m| m == "Emulation.setFocusEmulationEnabled"));
     }
 
     #[tokio::test]

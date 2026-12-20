@@ -16,8 +16,26 @@
     }
     return dom.epoch
   }
+  const armDomTail = () => {
+    if (dom.tail) {
+      if (dom.tail.takeRecords().length) dom.epoch++
+      clearTimeout(dom.timer)
+      dom.timer = setTimeout(domEpoch, 5000)
+      return
+    }
+    if (typeof MutationObserver !== "function") return
+    const observer = new MutationObserver(() => { dom.epoch++ })
+    observer.observe(document, { childList: true, subtree: true, attributes: true, characterData: true })
+    dom.tail = observer
+    dom.timer = setTimeout(domEpoch, 5000)
+  }
   const withEpoch = (epoch, result) => {
-    if (result && typeof result === "object") result.epoch = epoch
+    if (result && typeof result === "object") {
+      result.epoch = epoch
+      // Keep observing mutations between a needsSettle capture and the follow-up domQuiet call so content rendered
+      // in that gap is never missed by the epoch check.
+      if (result.needsSettle) armDomTail()
+    }
     return result
   }
   const quoted = (value) => {
@@ -31,13 +49,21 @@
     const style = getComputedStyle(element)
     return style.display === "none" || style.visibility === "hidden"
   }
-  const nextFrame = () => new Promise((resolve) => {
+  // Input types a click activates (submits, toggles or opens a picker): never clicked just to focus them.
+  const clickActivatedInputTypes = new Set(["button", "submit", "reset", "image", "checkbox", "radio", "file", "color", "range"])
+  const nextFrame = (timeout = 120) => new Promise((resolve) => {
     // A hidden tab may never run animation frames; a timer keeps the check from hanging.
-    let done = false
-    const finish = () => { if (!done) { done = true; resolve() } }
-    requestAnimationFrame(finish)
-    setTimeout(finish, 120)
+    let frame
+    const timer = setTimeout(() => {
+      globalThis.cancelAnimationFrame?.(frame)
+      resolve(false)
+    }, timeout)
+    frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(true) })
   })
+  // Unthrottled macrotask turn for hidden tabs (where Chrome pauses rAF and clamps setTimeout to ~1 Hz).
+  const nextTask = () => typeof MessageChannel === "function"
+    ? new Promise((resolve) => { const ch = new MessageChannel(); ch.port1.onmessage = () => resolve(); ch.port2.postMessage(null) })
+    : Promise.resolve()
   // The text a selector value asks for: a quoted string, /regex/flags (its literal characters), or bare text.
   const selectorText = (value) => {
     const raw = value.trim()
@@ -99,6 +125,44 @@
       resolve(null)
     }, 120)
   })
+  const CLIP_OVERFLOW = /^(auto|scroll|hidden|clip)$/
+  // Synchronous full-visibility check used when the tab is hidden (IntersectionObserver stalls on background tabs).
+  const isFullyVisibleInViewport = (element) => {
+    if (window !== window.top) return false
+    const vw = document.documentElement.clientWidth || innerWidth
+    const vh = document.documentElement.clientHeight || innerHeight
+    const rect = element.getBoundingClientRect()
+    if (rect.width <= 0 && rect.height <= 0) return false
+    if (rect.top < -0.5 || rect.left < -0.5 || rect.bottom > vh + 0.5 || rect.right > vw + 0.5) return false
+    const rootClipsBody = getComputedStyle(document.documentElement).overflowY !== "visible"
+    let cur = element
+    while (cur) {
+      if (getComputedStyle(cur).position === "fixed") break
+      const root = cur.getRootNode?.()
+      const parent = cur.parentElement || (root && root.nodeType === 11 ? root.host : null)
+      if (!parent || parent === document.documentElement) break
+      if (parent !== document.body || rootClipsBody) {
+        const style = getComputedStyle(parent)
+        const clipX = CLIP_OVERFLOW.test(style.overflowX) || CLIP_OVERFLOW.test(style.overflow)
+        const clipY = CLIP_OVERFLOW.test(style.overflowY) || CLIP_OVERFLOW.test(style.overflow)
+        if (clipX || clipY) {
+          const cr = parent.getBoundingClientRect()
+          if (clipX) {
+            const left = cr.left + parent.clientLeft
+            const right = left + parent.clientWidth
+            if (rect.left < left - 0.5 || rect.right > right + 0.5) return false
+          }
+          if (clipY) {
+            const top = cr.top + parent.clientTop
+            const bottom = top + parent.clientHeight
+            if (rect.top < top - 0.5 || rect.bottom > bottom + 0.5) return false
+          }
+        }
+      }
+      cur = parent
+    }
+    return true
+  }
   const rectOf = (element) => {
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
@@ -460,19 +524,31 @@
         const target = this.inj.retarget(element, "no-follow-label")
         if (!target) return "notconnected"
         let last = rectOf(target)
-        for (let count = 0; count < 2; count++) {
-          await nextFrame()
+        if (document.visibilityState === "visible") {
+          for (let count = 0; count < 2; count++) {
+            await nextFrame()
+            if (!target.isConnected) return "notconnected"
+            const now = rectOf(target)
+            if (now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height) return "stable"
+            last = now
+          }
+        } else {
+          // Chrome pauses rAF and clamps setTimeout to ~1 Hz on hidden tabs; yield one unthrottled task instead.
+          await nextTask()
           if (!target.isConnected) return "notconnected"
           const now = rectOf(target)
           if (now.x !== last.x || now.y !== last.y || now.width !== last.width || now.height !== last.height) return "stable"
-          last = now
         }
       }
       return "ok"
     },
     // Centers the element unless it is already fully in view (clipping scroll containers and iframes included).
     async scrollIntoView(element) {
-      if (document.visibilityState === "visible" && (await viewportRatio(element)) === 1) return
+      if (document.visibilityState === "visible") {
+        if ((await viewportRatio(element)) === 1) return
+      } else if (isFullyVisibleInViewport(element)) {
+        return
+      }
       element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" })
     },
     // A point inside the element in this frame's viewport coordinates, or null when it has no box in the viewport.
@@ -490,11 +566,11 @@
         const right = Math.min(rect.right, viewport.width)
         const bottom = Math.min(rect.bottom, viewport.height)
         if (right - left >= 1 && bottom - top >= 1) {
-          return { x: (left + right) / 2, y: (top + bottom) / 2, inViewport: true, viewport }
+          return { x: (left + right) / 2, y: (top + bottom) / 2, width: right - left, height: bottom - top, inViewport: true, viewport }
         }
       }
       const rect = rects[0]
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, inViewport: false, viewport }
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, width: rect.width, height: rect.height, inViewport: false, viewport }
     },
     rect(element) {
       return rectOf(element)
@@ -513,13 +589,18 @@
       if (label && label.control && (label.control === target || label.control === element)) return "done"
       return result.hitTargetDescription
     },
-    // Where an iframe's document starts, in its parent's viewport.
+    // Where the iframe's content box starts in this document's viewport, and how much a CSS transform on the iframe
+    // (or its ancestors) scales its content: a point at (x, y) in the frame is at (x * scaleX, y * scaleY) from there.
     frameOffset(element) {
       const rect = element.getBoundingClientRect()
       const style = getComputedStyle(element)
+      const scaleX = element.offsetWidth > 0 && rect.width > 0 ? rect.width / element.offsetWidth : 1
+      const scaleY = element.offsetHeight > 0 && rect.height > 0 ? rect.height / element.offsetHeight : 1
       return {
-        x: rect.left + element.clientLeft + parseFloat(style.paddingLeft || "0"),
-        y: rect.top + element.clientTop + parseFloat(style.paddingTop || "0"),
+        x: rect.left + (element.clientLeft + parseFloat(style.paddingLeft || "0")) * scaleX,
+        y: rect.top + (element.clientTop + parseFloat(style.paddingTop || "0")) * scaleY,
+        scaleX,
+        scaleY,
       }
     },
     viewport() {
@@ -562,11 +643,29 @@
         }
       } catch {}
     },
+    // Whether a person would click the element to type into it: text fields, textareas and contenteditable. A click
+    // on a button, link, checkbox or select activates it, so press/type focus those without one.
+    isTextEntry(element) {
+      const target = this.inj.retarget(element, "follow-label") || element
+      if (target instanceof HTMLTextAreaElement) return true
+      if (target instanceof HTMLInputElement) return !clickActivatedInputTypes.has(target.type.toLowerCase())
+      return target.isContentEditable === true
+    },
     // Whether a fill result may show the value: not for passwords and one-time codes.
     isSecret(element) {
       const target = this.inj.retarget(element, "follow-label") || element
       if (!(target instanceof HTMLInputElement)) return false
       return target.type.toLowerCase() === "password" || /one-time-code|password/.test(target.autocomplete || "")
+    },
+    // Whether human-mode fill should type key-by-key instead of insertText: login, credential, email and OTP fields.
+    isLoginField(element) {
+      const target = this.inj.retarget(element, "follow-label") || element
+      if (!(target instanceof HTMLInputElement)) return false
+      const type = target.type.toLowerCase()
+      if (type === "password" || type === "email") return true
+      if (type !== "" && type !== "text" && type !== "tel" && type !== "search" && type !== "url" && type !== "number") return false
+      const auto = (target.autocomplete || "").toLowerCase()
+      return /\b(username|email|one-time-code|current-password|new-password)\b/.test(auto) || auto.includes("password")
     },
     optionLabels(element) {
       const select = this.inj.retarget(element, "follow-label")
@@ -715,6 +814,12 @@
     },
 
     // Page state.
+    async nextFrame(timeout) {
+      // A background tab can miss frames even on a visible workspace.
+      const visible = document.visibilityState === "visible"
+      if (await nextFrame(timeout)) return true
+      return visible && document.visibilityState === "visible" ? false : "hidden"
+    },
     // status and redirects come from the navigation timing entry (redirectCount only counts same-origin redirects);
     // Chrome's error page reports the HTTP status or net error it shows.
     frameInfo() {
@@ -764,6 +869,12 @@
     // Resolves with { epoch } once the document (text included) has not changed for `quietMs`, or after `maxMs` at
     // most. It keeps counting changes until the next capture, which reports the epoch it ran at.
     domQuiet(quietMs, maxMs) {
+      if (document.visibilityState !== "visible") {
+        // On a hidden tab without focus emulation, Chrome throttles setTimeout to ~1 Hz. Arm the tail observer and
+        // let the Rust settle loop wait out quietMs using an unthrottled sleep instead.
+        armDomTail()
+        return Promise.resolve({ epoch: dom.epoch, hidden: true, scripts: Boolean(document.scripts?.length) })
+      }
       domEpoch()
       return new Promise((resolve) => {
         let finished = false

@@ -103,6 +103,74 @@ fn ready_state_matches(state: &str, target: LoadState) -> bool {
     }
 }
 
+pub(crate) fn is_protected_ui_error(error: &anyhow::Error) -> bool {
+    error.to_string().contains("Another extension's popup")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LifecycleWait {
+    Ready,
+    Blocked,
+    TimedOut,
+}
+
+fn is_right_document(page: &TabPage, navigation: Option<&NavigationId>) -> bool {
+    let Some(frame) = page.frame(&page.main_frame()) else { return false };
+    navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true)
+}
+
+/// Polls `page` until `ready` holds, `deadline` expires, or a periodic `frameInfo` probe either satisfies
+/// `probe_ready` or reports a foreign extension popup blocking CDP (so 302 redirects and pre-commit detaches
+/// exit promptly instead of waiting out the full navigation timeout).
+async fn wait_or_probe_protected_ui(
+    page: &Arc<TabPage>,
+    deadline: Instant,
+    ready: impl Fn(&TabPage) -> bool,
+    probe_ready: impl Fn(&TabPage, &serde_json::Value) -> bool,
+) -> LifecycleWait {
+    let mut last_probe = Instant::now();
+    loop {
+        if page.blocking_dialog().is_some() || ready(page) {
+            return LifecycleWait::Ready;
+        }
+        if last_probe.elapsed() >= Duration::from_millis(400) {
+            last_probe = Instant::now();
+            let main = page.main_frame();
+            match tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await {
+                Ok(Ok(info)) if probe_ready(page, &info) => return LifecycleWait::Ready,
+                Ok(Err(error)) if is_protected_ui_error(&error) => return LifecycleWait::Blocked,
+                _ => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            return LifecycleWait::TimedOut;
+        }
+        let mut rx = page.subscribe();
+        let _ = tokio::time::timeout(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
+    }
+}
+
+async fn wait_lifecycle_status(
+    page: &Arc<TabPage>,
+    target: LoadState,
+    navigation: Option<&NavigationId>,
+    deadline: Instant,
+) -> LifecycleWait {
+    wait_or_probe_protected_ui(
+        page,
+        deadline,
+        |page| {
+            is_right_document(page, navigation)
+                && page.frame(&page.main_frame()).is_some_and(|f| f.lifecycle.contains(&target))
+        },
+        |page, info| {
+            is_right_document(page, navigation)
+                && ready_state_matches(info["readyState"].as_str().unwrap_or(""), target)
+        },
+    )
+    .await
+}
+
 /// Waits for a lifecycle state of the main frame's current document (`navigation` when known), falling back to
 /// document.readyState for documents restored from the back/forward cache, which fire no lifecycle events.
 pub async fn wait_lifecycle(
@@ -111,45 +179,29 @@ pub async fn wait_lifecycle(
     navigation: Option<&NavigationId>,
     deadline: Instant,
 ) -> bool {
-    let mut last_probe = Instant::now();
-    loop {
-        if page.blocking_dialog().is_some() {
-            return true;
-        }
-        let main = page.main_frame();
-        if let Some(frame) = page.frame(&main) {
-            let right_document = navigation.map(|id| frame.navigation.as_ref() == Some(id)).unwrap_or(true);
-            if right_document && frame.lifecycle.contains(&target) {
-                return true;
-            }
-            if right_document && last_probe.elapsed() >= Duration::from_millis(400) {
-                last_probe = Instant::now();
-                if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_millis(500), page.call_value(&main, "frameInfo", vec![], false)).await
-                    && ready_state_matches(info["readyState"].as_str().unwrap_or(""), target) {
-                        return true;
-                    }
-            }
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        let mut rx = page.subscribe();
-        let _ = tokio::time::timeout(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
-    }
+    !matches!(wait_lifecycle_status(page, target, navigation, deadline).await, LifecycleWait::TimedOut)
 }
 
 /// After load: the network goes quiet and the DOM stops changing, within a cap.
 pub async fn settle(page: &Arc<TabPage>, deadline: Instant) {
     let cap = deadline.min(Instant::now() + Duration::from_secs(5));
     let main = page.main_frame();
-    page.wait_until(cap.saturating_duration_since(Instant::now()), Duration::from_millis(100), |page| {
-        page.lifecycle_has(&main, LoadState::NetworkIdle) || page.blocking_dialog().is_some()
-    })
-    .await;
+    if matches!(
+        wait_or_probe_protected_ui(
+            page,
+            cap,
+            |page| page.lifecycle_has(&main, LoadState::NetworkIdle),
+            |_, _| false,
+        )
+        .await,
+        LifecycleWait::Blocked
+    ) {
+        return;
+    }
     if page.dialog().is_none() {
-        let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(2_000) as u64;
-        if left > 50 {
-            let _ = tokio::time::timeout(Duration::from_millis(left + 200), page.call_value(&main, "quiet", vec![v(300), v(left)], false)).await;
+        let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(2));
+        if left > Duration::from_millis(50) {
+            let _ = crate::settle::wait_dom_quiet(page, &main, Duration::from_millis(300), left).await;
         }
     }
 }
@@ -166,13 +218,14 @@ async fn wait_for_state(page: &Arc<TabPage>, wait: WaitUntil, navigation: Option
         }
         WaitUntil::DomContentLoaded => wait_lifecycle(page, LoadState::DomContentLoaded, navigation, deadline).await,
         WaitUntil::Load => wait_lifecycle(page, LoadState::Load, navigation, deadline).await,
-        WaitUntil::Settle => {
-            let loaded = wait_lifecycle(page, LoadState::Load, navigation, deadline).await;
-            if loaded {
+        WaitUntil::Settle => match wait_lifecycle_status(page, LoadState::Load, navigation, deadline).await {
+            LifecycleWait::Ready => {
                 settle(page, deadline).await;
+                true
             }
-            loaded
-        }
+            LifecycleWait::Blocked => true,
+            LifecycleWait::TimedOut => false,
+        },
     }
 }
 
@@ -383,8 +436,34 @@ async fn element_state(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, st
     Ok(if state == "hidden" { !visible } else { visible })
 }
 
+/// Whether the text is in the page or any of its frames (same- or cross-origin): a document's innerText never includes
+/// its iframes, while snapshot shows them. `None` when the main frame could not be read; a child frame that can't be read
+/// (detached, mid-navigation) counts as not having the text.
+async fn any_frame_has_text(page: &Arc<TabPage>, main: &str, text: &str, exact: bool) -> Option<bool> {
+    let has = |frame: String| async move {
+        let call = page.call_value(&frame, "hasText", vec![v(text), v(exact)], false);
+        tokio::time::timeout(Duration::from_millis(1000), call).await.ok().and_then(Result::ok).map(|v| v.as_bool() == Some(true))
+    };
+    if has(main.to_string()).await? {
+        return Some(true);
+    }
+    for frame in page.frames() {
+        if frame.id != main && has(frame.id).await == Some(true) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// Waits until every given condition holds. Returns a description of what was waited for.
-pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &WaitFor, timeout: Duration) -> Result<String> {
+/// Check the display environment lazily: only a timed-out DOM wait needs it.
+pub async fn wait_for(
+    page: &Arc<TabPage>,
+    tab_state: &PageTab,
+    conditions: &WaitFor,
+    timeout: Duration,
+    wayland_session: fn() -> bool,
+) -> Result<String> {
     if let Some(ms) = conditions.ms {
         tokio::time::sleep(Duration::from_millis(ms.min(120_000))).await;
     }
@@ -434,13 +513,14 @@ pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &Wai
             && let Some(regex) = &conditions.url_regex {
                 ok = regex_matches(regex, "", &page.main_url())?;
             }
+        let url_matched = ok;
         if ok
             && let Some(text) = &conditions.text {
-                ok = page.call_value(&main, "hasText", vec![v(text), v(conditions.exact)], false).await.map(|v| v.as_bool() == Some(true)).unwrap_or(false);
+                ok = any_frame_has_text(page, &main, text, conditions.exact).await == Some(true);
             }
         if ok
             && let Some(text) = &conditions.text_gone {
-                ok = page.call_value(&main, "hasText", vec![v(text), v(conditions.exact)], false).await.map(|v| v.as_bool() == Some(false)).unwrap_or(false);
+                ok = any_frame_has_text(page, &main, text, conditions.exact).await == Some(false);
             }
         if ok
             && let Some(spec) = &conditions.spec {
@@ -450,7 +530,25 @@ pub async fn wait_for(page: &Arc<TabPage>, tab_state: &PageTab, conditions: &Wai
             return Ok(waiting_for.join(", "));
         }
         if Instant::now() >= deadline {
-            bail!("Timed out after {} ms waiting for {}", timeout.as_millis(), if waiting_for.is_empty() { "nothing".into() } else { waiting_for.join(", ") });
+            let waiting = if waiting_for.is_empty() { "nothing".into() } else { waiting_for.join(", ") };
+            let message = format!("Timed out after {} ms waiting for {waiting}", timeout.as_millis());
+            if url_matched && wayland_session() {
+                // A 500 ms timer can land on the next 1 Hz tick. Allow another second for setup and IPC.
+                const FRAME_MS: u64 = 500;
+                let budget = Duration::from_millis(FRAME_MS + 2_000);
+                let probe = page.call_value(&main, "nextFrame", vec![v(FRAME_MS)], false);
+                match tokio::time::timeout(budget, probe).await {
+                    Ok(Ok(Value::Bool(false))) => {
+                        bail!("{message}. requestAnimationFrame did not fire within {FRAME_MS} ms. {}", crate::WAYLAND_FRAME_HINT);
+                    }
+                    Ok(Ok(Value::String(state))) if state == "hidden" => {
+                        bail!("{message}. The tab was hidden, which can pause animation frames. Bring it to the foreground on a visible workspace and retry.");
+                    }
+                    // A slow or failed probe alone tells us nothing about frames.
+                    _ => {}
+                }
+            }
+            bail!("{message}");
         }
         let mut rx = page.subscribe();
         let _ = tokio::time::timeout(Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())), rx.changed()).await;
@@ -492,6 +590,98 @@ pub fn parse_wait_for(args: &Value) -> Result<WaitFor> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
+    use browse_core::{ToolContext, testing::SingleTabBrowser};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::broadcast;
+
+    enum FrameReply {
+        Stalled,
+        Hidden,
+        Fired,
+        Unsupported,
+        Hung,
+    }
+
+    struct WaitTab {
+        events: broadcast::Sender<CdpEvent>,
+        reply: FrameReply,
+        probes: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Cdp for WaitTab {
+        async fn send(&self, method: &str, params: Value, _: Option<&str>) -> Result<Value, CdpError> {
+            Ok(match method {
+                "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "main", "url": "https://example.test/", "loaderId": "l1" } } }),
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 7 }),
+                "Runtime.evaluate" => json!({ "result": { "type": "object", "objectId": "helpers" } }),
+                "Runtime.callFunctionOn" => {
+                    let function = params["functionDeclaration"].as_str().unwrap();
+                    if function.contains("this.hasText(") {
+                        return Ok(json!({ "result": { "value": false } }));
+                    }
+                    assert!(function.contains("this.nextFrame("), "{function}");
+                    assert_eq!(params["awaitPromise"], true);
+                    assert_eq!(params["arguments"][0]["value"], r#"[{"v":500}]"#);
+                    self.probes.fetch_add(1, Ordering::SeqCst);
+                    match self.reply {
+                        FrameReply::Stalled => {
+                            tokio::time::sleep(Duration::from_millis(1_500)).await;
+                            json!({ "result": { "value": false } })
+                        }
+                        FrameReply::Hidden => json!({ "result": { "value": "hidden" } }),
+                        FrameReply::Fired => json!({ "result": { "value": true } }),
+                        FrameReply::Unsupported => return Err(CdpError::Protocol("unsupported helper".into())),
+                        FrameReply::Hung => std::future::pending().await,
+                    }
+                }
+                _ => json!({}),
+            })
+        }
+
+        fn events(&self) -> broadcast::Receiver<CdpEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    async fn timed_out_wait(args: Value, reply: FrameReply, wayland: fn() -> bool, probes: usize) -> String {
+        let cdp = Arc::new(WaitTab { events: broadcast::channel(16).0, reply, probes: AtomicUsize::new(0) });
+        let ctx = ToolContext { browser: Arc::new(SingleTabBrowser::new(CdpTabDriver::new(cdp.clone()))), file_roots: vec![] };
+        let tab = crate::state::tab(&ctx, 1).await.unwrap();
+        let page = tab.page(&ctx).await.unwrap();
+        let conditions = parse_wait_for(&args).unwrap();
+        let error = wait_for(&page, &tab, &conditions, Duration::ZERO, wayland).await.unwrap_err();
+        assert_eq!(cdp.probes.load(Ordering::SeqCst), probes);
+        error.to_string()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_distinguishes_stalled_frames_from_background_tabs() {
+        let args = json!({ "text": "ready" });
+        let error = timed_out_wait(args.clone(), FrameReply::Stalled, || true, 1).await;
+        assert!(error.starts_with("Timed out after 0 ms waiting for text \"ready\""));
+        assert!(error.contains("requestAnimationFrame"));
+        assert!(error.contains(crate::WAYLAND_FRAME_HINT));
+        let error = timed_out_wait(args, FrameReply::Hidden, || true, 1).await;
+        assert!(error.contains("tab was hidden"));
+        assert!(!error.contains("Wayland"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_preserves_the_timeout_without_evidence_of_stalled_frames() {
+        let args = json!({ "text": "ready" });
+        let original = "Timed out after 0 ms waiting for text \"ready\"";
+        for reply in [FrameReply::Fired, FrameReply::Unsupported, FrameReply::Hung] {
+            assert_eq!(timed_out_wait(args.clone(), reply, || true, 1).await, original);
+        }
+        assert_eq!(timed_out_wait(args, FrameReply::Stalled, || false, 0).await, original);
+        let unmatched = json!({ "text": "ready", "url": "/elsewhere" });
+        let error = timed_out_wait(unmatched, FrameReply::Stalled, || true, 0).await;
+        assert_eq!(error, format!("{original}, url \"/elsewhere\""));
+    }
 
     #[test]
     fn urls_normalize() {

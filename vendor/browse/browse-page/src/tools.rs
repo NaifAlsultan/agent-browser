@@ -239,7 +239,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             bail!("{} only apply when navigate opens a tab (without tab); this tab keeps the options it was opened with", given.join(", "));
         }
         let c = open(&ctx, &args).await?;
-        return navigate_in(&c, &args).await;
+        return Ok(json_output(Value::Object(navigate_in(&c, &args).await?)));
     }
     let action = str_arg(&args, "action").unwrap_or("goto");
     if action != "goto" {
@@ -247,28 +247,63 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let url = navigation::normalize_url(str_arg(&args, "url").ok_or_else(|| anyhow!("navigate needs a url (and `tab` to navigate an open tab; without it, it opens a new one)"))?)?;
     let options = TabOptions::from_args(&args)?;
+    // A read-only tab refuses navigations, so it opens straight at the URL.
+    let info = ctx.browser.open_tab(options.read_only.then_some(url.as_str()), &options).await?;
+    let output = |mut out: Map<String, Value>| {
+        if let Some(browser) = &info.options.browser {
+            out.insert("browser".into(), json!(browser));
+        }
+        json_output(Value::Object(out))
+    };
     if options.read_only {
-        // A read-only tab refuses navigations, so it opens straight at the URL.
-        let info = ctx.browser.open_tab(Some(&url), &options).await?;
         let c = open_tab(&ctx, info.tab).await?;
         let mut out = Map::new();
         out.insert("tab".into(), json!(info.tab));
         out.insert("url".into(), json!(c.page.main_url()));
         let main = c.page.main_frame();
-        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            out.insert("title".into(), info["title"].clone());
+        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
+            Ok(Ok(info)) => {
+                out.insert("title".into(), info["title"].clone());
+            }
+            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
+                out.insert("warning".into(), json!(error.to_string()));
+            }
+            _ => {}
         }
         c.page.release().await;
-        return Ok(json_output(Value::Object(out)));
+        return Ok(output(out));
     }
-    let info = ctx.browser.open_tab(None, &options).await?;
     let opened = async {
         let c = open_tab(&ctx, info.tab).await?;
         navigate_in(&c, &args).await
     }
     .await;
     match opened {
-        Ok(output) => Ok(output),
+        Ok(out) => Ok(output(out)),
+        Err(error) if navigation::is_protected_ui_error(&error) => {
+            // Another extension's UI (e.g. a passkey prompt) detached Chrome during Page.navigate: keep the live tab
+            // alive and return its id with the protected-UI guidance so the agent can hand off to the user. If the
+            // tab is gone or was blanked back to about:blank (e.g. by an allowlist violation), do not return a fake
+            // success on the disallowed URL.
+            let Some(live) = ctx
+                .browser
+                .tabs()
+                .await
+                .ok()
+                .and_then(|tabs| tabs.into_iter().find(|t| t.tab == info.tab))
+            else {
+                return Err(error);
+            };
+            if live.url.is_empty() || live.url == "about:blank" {
+                let _ = ctx.browser.close_tab(info.tab).await;
+                return Err(error);
+            }
+            let mut out = Map::new();
+            out.insert("tab".into(), json!(info.tab));
+            out.insert("url".into(), json!(live.url));
+            out.insert("warning".into(), json!(error.to_string()));
+            Ok(output(out))
+        }
         Err(error) => {
             // Nothing to keep: the tab only ever showed about:blank.
             let _ = ctx.browser.close_tab(info.tab).await;
@@ -277,7 +312,7 @@ async fn navigate(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
 }
 
-async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
+async fn navigate_in(c: &Ctx, args: &Value) -> Result<Map<String, Value>> {
     let action = str_arg(args, "action").unwrap_or(if args.get("url").is_some() { "goto" } else { "" });
     let wait = WaitUntil::parse(str_arg(args, "waitUntil"))?;
     let timeout = timeout_arg(args, 30_000);
@@ -321,10 +356,16 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
     let extra = aftermath::describe(&c.ctx, &c.page, &before, AfterOptions::default()).await;
     let mut extra = extra;
     // While a navigation is pending Chrome holds commands for the page until it commits; don't wait on it.
-    if c.page.dialog().is_none() && !extra.contains_key("title") && c.page.pending_navigation().is_none() {
+    if c.page.dialog().is_none() && !extra.contains_key("title") && !extra.contains_key("warning") && c.page.pending_navigation().is_none() {
         let main = c.page.main_frame();
-        if let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
-            extra.insert("title".into(), info["title"].clone());
+        match tokio::time::timeout(Duration::from_secs(2), c.page.call_value(&main, "frameInfo", vec![], false)).await {
+            Ok(Ok(info)) => {
+                extra.insert("title".into(), info["title"].clone());
+            }
+            Ok(Err(error)) if navigation::is_protected_ui_error(&error) => {
+                extra.insert("warning".into(), json!(error.to_string()));
+            }
+            _ => {}
         }
     }
     if let Some(warning) = out.remove("warning") {
@@ -333,7 +374,7 @@ async fn navigate_in(c: &Ctx, args: &Value) -> Result<ToolOutput> {
     out.extend(extra);
     out.insert("tab".into(), json!(c.page.tab()));
     c.page.release().await;
-    Ok(json_output(Value::Object(out)))
+    Ok(out)
 }
 
 // snapshot
@@ -427,6 +468,15 @@ struct Field {
     checked: Option<bool>,
 }
 
+/// Maximum length for typing sensitive/login fills key-by-key instead of `insertText`.
+const MAX_TYPED_FILL_CHARS: usize = 64;
+
+fn is_typable_fill_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= MAX_TYPED_FILL_CHARS
+        && text.chars().all(|c| c.is_ascii() && !c.is_ascii_control() && crate::input::char_definition(c).is_some())
+}
+
 fn parse_field(value: &Value) -> Result<Field> {
     let spec = Spec::from_args(value).ok_or_else(|| anyhow!("each field needs a ref or a selector"))?;
     let text = match value.get("value") {
@@ -458,15 +508,15 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
             let mut filled: Vec<Value> = Vec::new();
+            // Armed only after initial unblocked resolution succeeds inside `fill_one`, and never covers `submit`
+            // pressing Enter so a passkey prompt opened by form submission is preserved.
+            let mut armed = false;
             for field in &fields {
-                let result = match fill_one(c, input, field, timeout, force).await {
-                    // Another extension's autofill menu can take the field's focus and the debugger with it; once browse
-                    // is back, find the field again.
-                    Err(error) if crate::page::is_stale(&error) || error.to_string().contains("navigated or re-rendered") => {
-                        fill_one(c, input, field, timeout, force).await
-                    }
-                    result => result,
-                };
+                let mut result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
+                if let Err(error) = &result && is_retryable_input_interrupt(error) {
+                    // Another extension's autofill menu can take focus and the debugger; once browse is back, retry.
+                    result = fill_one_scoped(c, input, field, timeout, force, &mut armed).await;
+                }
                 match result {
                     Ok(done) => filled.push(done),
                     Err(error) if fields.len() > 1 && error.downcast_ref::<Interrupted>().is_none() => {
@@ -490,7 +540,28 @@ async fn fill(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     .await
 }
 
-async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool) -> Result<Value> {
+fn is_retryable_input_interrupt(error: &anyhow::Error) -> bool {
+    crate::page::is_stale(error)
+        || error.to_string().contains("navigated or re-rendered")
+        || error.to_string().contains(snapshot::INTERRUPTED_COMMAND)
+}
+
+async fn fill_one_scoped(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Duration, force: bool, armed: &mut bool) -> Result<Value> {
+    if *armed {
+        browse_core::with_protected_ui_eviction(c.page.tab(), fill_one(c, input, field, timeout, force, armed)).await
+    } else {
+        fill_one(c, input, field, timeout, force, armed).await
+    }
+}
+
+async fn fill_one(
+    c: &Ctx,
+    input: &mut Input<'_>,
+    field: &Field,
+    timeout: Duration,
+    force: bool,
+    armed: &mut bool,
+) -> Result<Value> {
     let resolved = target::resolve(&c.page, &c.tab_state, &field.spec, ResolveOptions { timeout, act: true }).await?;
     let label = target_label(&field.spec, &resolved.label);
     let kind = c.page.call_element(&resolved.element, "kind", vec![], false).await?;
@@ -528,73 +599,129 @@ async fn fill_one(c: &Ctx, input: &mut Input<'_>, field: &Field, timeout: Durati
             }
             let deadline = Instant::now() + timeout;
             actions::wait_editable(&c.page, &resolved, deadline, force).await?;
-            let resolved = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
-            let label = target_label(&field.spec, &resolved.label);
-            let text = field.value.clone().unwrap_or_default();
-            let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
-            match state.as_str() {
-                Some("needsinput") => {
-                    // Input goes to whatever has focus: make sure that is the field.
-                    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-                        bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
-                    }
-                    if text.is_empty() {
-                        input.press("Delete").await?;
-                    } else {
-                        input.insert_text(&text).await?;
-                    }
+            let (resolved, point) = actions::ensure_reachable(&c.page, &c.tab_state, input, &field.spec, deadline, force).await?;
+            // Initial unblocked target resolution + reachability succeeded: any foreign extension UI that opens now
+            // during field focus/typing is an autofill popup and may be evicted.
+            *armed = true;
+            browse_core::with_protected_ui_eviction(c.page.tab(), async {
+                let label = target_label(&field.spec, &resolved.label);
+                let text = field.value.clone().unwrap_or_default();
+                // Type short printable ASCII values key-by-key into login/credential/OTP fields when human input is on,
+                // keeping ordinary text fills fast (Input.insertText) and falling back for long/non-ASCII/control values.
+                let typed_fill = input.human()
+                    && kind == "input"
+                    && is_typable_fill_text(&text)
+                    && c.page.call_element(&resolved.element, "isLoginField", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                if typed_fill
+                    && let Some(at) = point
+                    && c.page.call_element(&resolved.element, "isFocused", vec![], false).await.ok().and_then(|v| v.as_bool()) != Some(true)
+                {
+                    input.click(at, "left", 1).await?;
                 }
-                Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
-                _ => {}
-            }
-            let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
-            if secret {
-                return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
-            }
-            Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+                let state = c.page.call_element(&resolved.element, "fill", vec![v(&text)], true).await?;
+                match state.as_str() {
+                    Some("needsinput") => {
+                        // Input goes to whatever has focus: make sure that is the field.
+                        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                            bail!("{} did not take focus (it may be disabled, hidden, covered or not editable), so nothing was typed", label);
+                        }
+                        if text.is_empty() {
+                            input.press("Delete").await?;
+                        } else if typed_fill {
+                            input.type_text(&text, 0.0).await?;
+                        } else {
+                            input.insert_text(&text).await?;
+                        }
+                    }
+                    Some("error:notconnected") => bail!("{} was removed from the page while filling it", label),
+                    _ => {}
+                }
+                let secret = c.page.call_element(&resolved.element, "isSecret", vec![], true).await.ok().and_then(|v| v.as_bool()).unwrap_or(false);
+                if secret {
+                    return Ok(json!({ "target": label, "value": format!("[hidden: {} characters]", text.chars().count()) }));
+                }
+                Ok(json!({ "target": label, "value": truncate(&text, 80) }))
+            })
+            .await
         }
     }
 }
 
 // type / press
 
-async fn focus_target(c: &Ctx, input: &mut Input<'_>, args: &Value) -> Result<Option<Value>> {
+async fn focus_target(
+    c: &Ctx,
+    input: &mut Input<'_>,
+    args: &Value,
+    arm_after_resolve: bool,
+    armed: Option<&mut bool>,
+) -> Result<Option<Value>> {
     let Some(spec) = Spec::from_args(args) else { return Ok(None) };
     let timeout = timeout_arg(args, ACTION_TIMEOUT_MS);
-    if input.human() {
-        // A person clicks into the field before typing, unless it already has focus.
-        let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
-        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
-            return Ok(Some(target_label(&spec, &resolved.label)));
-        }
-        let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
-        let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
-        input.click(at, "left", 1).await?;
-        let label = target_label(&spec, &resolved.label);
-        // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
-        if !was_focused && args.get("position").is_none() {
-            c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
-        }
-        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-            // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
-            c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+    // A person clicks into a text field before typing, unless it already has focus. A click on a button, link,
+    // checkbox or select would activate it before the key does, so those only take focus.
+    let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
+    if let Some(flag) = armed {
+        *flag = true;
+    }
+    let finish = async {
+        if input.human() && c.page.call_element(&resolved.element, "isTextEntry", vec![], true).await?.as_bool() == Some(true) {
+            if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true) {
+                return Ok(Some(target_label(&spec, &resolved.label)));
+            }
+            let (resolved, at) = actions::locate(&c.page, &c.tab_state, input, &spec, pointer_options(args, true)).await?;
+            let was_focused = c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() == Some(true);
+            input.click(at, "left", 1).await?;
+            let label = target_label(&spec, &resolved.label);
+            // The click lands mid-field; typing into a field that wasn't focused appends, unless a position was given.
+            if !was_focused && args.get("position").is_none() {
+                c.page.call_element(&resolved.element, "caretToEnd", vec![], true).await?;
+            }
             if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-                bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+                // The click didn't focus it (a custom widget, or the click landed on a non-focusable part): focus it.
+                c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+                if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+                    bail!("{} did not take focus (it may be disabled or not focusable), so no keys were sent", label);
+                }
+            }
+            return Ok(Some(label));
+        }
+        let label = target_label(&spec, &resolved.label);
+        let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
+        if focused.as_str() == Some("error:notconnected") {
+            bail!("{} was removed from the page", label);
+        }
+        // Keys go to whatever has focus: make sure that is the target.
+        if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
+            bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
+        }
+        Ok(Some(label))
+    };
+    if arm_after_resolve {
+        browse_core::with_protected_ui_eviction(c.page.tab(), finish).await
+    } else {
+        finish.await
+    }
+}
+
+async fn focus_target_with_retry(
+    c: &Ctx,
+    input: &mut Input<'_>,
+    args: &Value,
+    allow_retry: bool,
+    arm_after_resolve: bool,
+) -> Result<Option<Value>> {
+    let mut armed = false;
+    match focus_target(c, input, args, arm_after_resolve, Some(&mut armed)).await {
+        Err(error) if allow_retry && (!arm_after_resolve || armed) && is_retryable_input_interrupt(&error) => {
+            if arm_after_resolve {
+                browse_core::with_protected_ui_eviction(c.page.tab(), focus_target(c, input, args, false, None)).await
+            } else {
+                focus_target(c, input, args, false, None).await
             }
         }
-        return Ok(Some(label));
+        result => result,
     }
-    let resolved = target::resolve(&c.page, &c.tab_state, &spec, ResolveOptions { timeout, act: true }).await?;
-    let label = target_label(&spec, &resolved.label);
-    let focused = c.page.call_element(&resolved.element, "focusForTyping", vec![], true).await?;
-    if focused.as_str() == Some("error:notconnected") {
-        bail!("{} was removed from the page", label);
-    }
-    // Keys go to whatever has focus: make sure that is the target.
-    if c.page.call_element(&resolved.element, "isFocused", vec![], false).await?.as_bool() != Some(true) {
-        bail!("{} did not take focus (it may be disabled, hidden or not focusable), so no keys were sent", label);
-    }
-    Ok(Some(label))
 }
 
 async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
@@ -604,10 +731,17 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let submit = bool_arg(&args, "submit");
     run_action(&c, AfterOptions::default(), move |c, input, out| {
         Box::pin(async move {
-            if let Some(target) = focus_target(c, input, &args).await? {
-                out.insert("target".into(), target);
+            if Spec::from_args(&args).is_some() {
+                if let Some(target) = focus_target_with_retry(c, input, &args, true, true).await? {
+                    out.insert("target".into(), target);
+                }
+            } else {
+                // Require a live non-evicting probe before arming eviction so a bare `type` on a cached page
+                // cannot evict a pre-existing prompt whose detach event hasn't arrived yet; `call_value`
+                // automatically refreshes a stale isolated world after on-demand recovery.
+                let _ = c.page.call_value(&c.page.main_frame(), "frameInfo", vec![], false).await?;
             }
-            input.type_text(&text, delay).await?;
+            browse_core::with_protected_ui_eviction(c.page.tab(), input.type_text(&text, delay)).await?;
             if submit {
                 input.press("Enter").await?;
             }
@@ -619,28 +753,40 @@ async fn type_tool(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
 }
 
 async fn press(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
-    let c = open_input(&ctx, &args, "press").await?;
     let keys: Vec<String> = match args.get("key") {
         Some(Value::String(key)) => vec![key.clone()],
         Some(Value::Array(keys)) => keys.iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
         _ => bail!("press needs a key, like \"Enter\", \"Control+A\" or [\"Tab\", \"Tab\", \"Enter\"]"),
     };
-    let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
-    run_action(&c, AfterOptions::default(), move |c, input, out| {
-        Box::pin(async move {
-            if let Some(target) = focus_target(c, input, &args).await? {
-                out.insert("target".into(), target);
-            }
-            for _ in 0..count {
-                for key in &keys {
-                    input.press(key).await?;
+    let tab = browse_core::require_tab(&args)?;
+    ctx.check_input(tab, "press", false).await?;
+    let is_escape = keys.iter().any(|k| matches!(k.as_str(), "Escape" | "Esc"));
+    let body = async move {
+        let c = open_input(&ctx, &args, "press").await?;
+        let count = args.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 100);
+        run_action(&c, AfterOptions::default(), move |c, input, out| {
+            Box::pin(async move {
+                if let Some(target) = focus_target_with_retry(c, input, &args, is_escape, false).await? {
+                    out.insert("target".into(), target);
                 }
-            }
-            out.insert("pressed".into(), json!(keys));
-            Ok(())
+                for _ in 0..count {
+                    for key in &keys {
+                        input.press(key).await?;
+                    }
+                }
+                out.insert("pressed".into(), json!(keys));
+                Ok(())
+            })
         })
-    })
-    .await
+        .await
+    };
+    // Escape / Esc is the explicit agent gesture to dismiss an unwanted extension popup; arm before `open_input`
+    // so initial page attachment can also evict if the popup was already open.
+    if is_escape {
+        browse_core::with_protected_ui_eviction(tab, body).await
+    } else {
+        body.await
+    }
 }
 
 // select
@@ -1033,6 +1179,41 @@ where
 
 const MAX_EVAL_CHARS: usize = 100_000;
 
+async fn finish_eval_timeout(page: &Arc<TabPage>, frame_used: &str, timeout: Duration) -> anyhow::Error {
+    let stopped = eval::stop(page, frame_used).await;
+    page.release().await;
+    match stopped {
+        eval::Stop::Stopped => anyhow!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
+        eval::Stop::Idle => anyhow!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
+        eval::Stop::Stuck => anyhow!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
+    }
+}
+
+async fn finish_eval_lost<F>(
+    page: &Arc<TabPage>,
+    frame_used: &str,
+    started_main_gen: Option<u64>,
+    frame_changed_for: F,
+    wait_for_reattach: bool,
+) -> anyhow::Error
+where
+    F: Fn(&TabPage) -> bool,
+{
+    let main_gen = |page: &TabPage| page.frame(&page.main_frame()).map(|f| f.generation);
+    if wait_for_reattach && frame_used != page.main_frame() && page.frame(frame_used).is_none() {
+        page.wait_until(Duration::from_millis(150), Duration::from_millis(25), |page| {
+            page.frame(frame_used).is_some()
+                || main_gen(page) != started_main_gen
+                || page.pending_navigation().is_some()
+        })
+        .await;
+    }
+    page.release().await;
+    let main_navigated = main_gen(page) != started_main_gen || page.pending_navigation().is_some();
+    let frame_changed = frame_changed_for(page);
+    eval::lost_context(page, frame_used, main_navigated, frame_changed)
+}
+
 async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     let c = open(&ctx, &args).await?;
     let expression = str_arg(&args, "expression").ok_or_else(|| anyhow!("eval needs an expression"))?.to_string();
@@ -1059,8 +1240,11 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     };
     let page = c.page.clone();
     let callable = element.is_some() || arg.is_some();
-    let generation = |page: &TabPage| page.frame(&page.main_frame()).map(|f| f.generation);
-    let started_generation = generation(&page);
+    let frame_gen = |page: &TabPage, id: &str| page.frame(id).map(|f| f.generation);
+    let main_gen = |page: &TabPage| frame_gen(page, &page.main_frame());
+    let started_main_gen = main_gen(&page);
+    let initial_frame_gen = frame_gen(&page, &frame);
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut attempt = 0;
     let outcome = loop {
         attempt += 1;
@@ -1074,12 +1258,28 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
         };
         let (target, compile) = match run.await {
             Ok(ready) => ready,
-            Err(error) if eval::is_lost(&error) && attempt < 2 && element.is_none() && generation(&page) == started_generation => continue,
+            Err(error)
+                if eval::is_lost(&error)
+                    && attempt < 2
+                    && element.is_none()
+                    && frame == page.main_frame()
+                    && main_gen(&page) == started_main_gen
+                    && frame_gen(&page, &frame) == initial_frame_gen =>
+            {
+                continue;
+            }
             Err(error) if eval::is_lost(&error) => {
                 c.page.release().await;
-                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| generation(page) != started_generation || page.pending_navigation().is_some()).await;
-                let navigated = generation(&page) != started_generation || page.pending_navigation().is_some();
-                return Err(eval::lost_context(&page, navigated));
+                let wait = if frame == page.main_frame() { Duration::from_millis(1_000) } else { Duration::from_millis(250) };
+                page.wait_until(wait, Duration::from_millis(50), |page| {
+                    main_gen(page) != started_main_gen
+                        || page.pending_navigation().is_some()
+                        || frame_gen(page, &frame) != initial_frame_gen
+                })
+                .await;
+                let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                let frame_changed = frame_gen(&page, &frame) != initial_frame_gen;
+                return Err(eval::lost_context(&page, &frame, main_navigated, frame_changed));
             }
             Err(error) => {
                 c.page.release().await;
@@ -1087,27 +1287,114 @@ async fn eval(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
             }
         };
         let frame_used = target.frame_id().to_string();
-        let result = tokio::time::timeout(timeout, eval::run(&page, &target, compile, &expression, arg.as_ref(), callable)).await;
-        match result {
-            Err(_) => {
-                let stopped = eval::stop(&page, &frame_used).await;
-                c.page.release().await;
-                match stopped {
-                    eval::Stop::Stopped => bail!("eval timed out after {} ms; the script was still running, so browse stopped it", timeout.as_millis()),
-                    eval::Stop::Idle => bail!("eval timed out after {} ms waiting for its result (the code may still finish in the page)", timeout.as_millis()),
-                    eval::Stop::Stuck => bail!("eval timed out after {} ms and browse could not stop the script: the tab is not responding. Close or reload the tab", timeout.as_millis()),
+        let is_iframe = frame_used != page.main_frame();
+        let started_frame_gen = frame_gen(&page, &frame_used);
+        let frame_changed_for = |page: &TabPage| {
+            frame_gen(page, &frame_used) != started_frame_gen || frame_gen(page, &frame) != initial_frame_gen
+        };
+        let generation_intact = |page: &TabPage| {
+            main_gen(page) == started_main_gen && !frame_changed_for(page)
+        };
+
+        // Phase 1: Compile/parse for the original document generation without any grace period, so a navigation
+        // interrupting compilation cancels immediately and never dispatches user code into a replacement document.
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let prepared = {
+            let prep_fut = eval::prepare(&page, compile, initial_frame_gen, &expression);
+            let mut rx = page.subscribe();
+            let frame_waiter = async {
+                loop {
+                    if !generation_intact(&page) {
+                        return;
+                    }
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            tokio::select! {
+                res = tokio::time::timeout(remaining, prep_fut) => match res {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(error)) if eval::is_lost(&error) => {
+                        let wait = if is_iframe { Duration::from_millis(250) } else { Duration::from_millis(1_000) };
+                        page.wait_until(wait, Duration::from_millis(50), |page| {
+                            !generation_intact(page) || page.pending_navigation().is_some()
+                        })
+                        .await;
+                        let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                        let frame_changed = frame_changed_for(&page);
+                        if !is_iframe && !main_navigated && !frame_changed && attempt < 2 && element.is_none() {
+                            continue;
+                        }
+                        return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, !main_navigated).await);
+                    }
+                    Ok(Err(error)) => {
+                        c.page.release().await;
+                        return Err(error);
+                    }
+                    Err(_) => return Err(finish_eval_timeout(&page, &frame_used, timeout).await),
+                },
+                _ = frame_waiter => {
+                    return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await);
                 }
             }
+        };
+
+        if !generation_intact(&page) {
+            return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await);
+        }
+
+        // Phase 2: Dispatch user code guarded against the original document generation. Only an already-dispatched
+        // execution gets the 100 ms grace period to finish delivering a synchronous return value.
+        let dispatched = std::sync::atomic::AtomicBool::new(false);
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let eval_fut = eval::execute(&page, &target, prepared, arg.as_ref(), callable, generation_intact, &dispatched);
+        tokio::pin!(eval_fut);
+        let mut rx = page.subscribe();
+        let frame_waiter = async {
+            loop {
+                if !generation_intact(&page) {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        let raced = tokio::select! {
+            res = tokio::time::timeout(remaining, &mut eval_fut) => Some(res),
+            _ = frame_waiter => None,
+        };
+        let result = match raced {
+            Some(res) => res,
+            None => {
+                if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                    match tokio::time::timeout(Duration::from_millis(100), &mut eval_fut).await {
+                        Ok(Ok(outcome)) => Ok(Ok(outcome)),
+                        Ok(Err(error)) if !eval::is_lost(&error) => Ok(Err(error)),
+                        _ => return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await),
+                    }
+                } else {
+                    return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, true).await);
+                }
+            }
+        };
+        match result {
+            Err(_) => return Err(finish_eval_timeout(&page, &frame_used, timeout).await),
             Ok(Err(error)) if eval::is_lost(&error) => {
                 // The navigation's events can trail the error: give them a moment.
-                page.wait_until(Duration::from_millis(1_000), Duration::from_millis(50), |page| generation(page) != started_generation || page.pending_navigation().is_some()).await;
-                let navigated = generation(&page) != started_generation || page.pending_navigation().is_some();
-                // A stale context that ran nothing: run it once more in a fresh one.
-                if !navigated && attempt < 2 && element.is_none() {
+                let wait = if is_iframe { Duration::from_millis(250) } else { Duration::from_millis(1_000) };
+                page.wait_until(wait, Duration::from_millis(50), |page| {
+                    !generation_intact(page) || page.pending_navigation().is_some()
+                })
+                .await;
+                let main_navigated = main_gen(&page) != started_main_gen || page.pending_navigation().is_some();
+                let frame_changed = frame_changed_for(&page);
+                // Never replay an already-dispatched iframe eval (even when navigation events trail by > 1 s).
+                if !is_iframe && !main_navigated && !frame_changed && attempt < 2 && element.is_none() {
                     continue;
                 }
-                c.page.release().await;
-                return Err(eval::lost_context(&page, navigated));
+                return Err(finish_eval_lost(&page, &frame_used, started_main_gen, frame_changed_for, !main_navigated).await);
             }
             Ok(other) => break other,
         }
@@ -1145,7 +1432,7 @@ async fn wait_for(ctx: ToolContext, args: Value) -> Result<ToolOutput> {
     }
     let timeout = timeout_arg(&args, ACTION_TIMEOUT_MS);
     let started = std::time::Instant::now();
-    let waited = navigation::wait_for(&c.page, &c.tab_state, &conditions, timeout).await;
+    let waited = navigation::wait_for(&c.page, &c.tab_state, &conditions, timeout, crate::wayland_session).await;
     c.page.release().await;
     let waited = waited?;
     let mut out = Map::new();
@@ -1297,5 +1584,633 @@ mod tests {
         assert_eq!(option_index(&state, &json!({ "label": "United  States" })), Some(0));
         assert_eq!(option_index(&state, &json!({ "index": 1 })), Some(1));
         assert_eq!(option_index(&state, &json!({ "valueOrLabel": "Atlantis" })), None);
+    }
+
+    #[derive(Clone, Copy)]
+    enum SubframeBehavior {
+        Hang,
+        StaleAfterCommit,
+        StaleWithoutEvent,
+        StaleDuringParses,
+        ReturnAfterCommit,
+    }
+
+    /// Minimal fake `TabDriver` with a main frame and one cross-origin subframe for testing `eval` navigation races.
+    struct FakeIframeDriver {
+        events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
+        behavior: SubframeBehavior,
+        subframe_evals: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl browse_core::CaptureDriver for FakeIframeDriver {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(browse_core::DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(browse_core::DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl TabDriver for FakeIframeDriver {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("main"),
+                    parent: None,
+                    url: "https://shop.example/checkout".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(1),
+                },
+                browse_core::Frame {
+                    id: browse_core::FrameId::from("sub"),
+                    parent: Some(browse_core::FrameId::from("main")),
+                    url: "https://pay.example/step1".into(),
+                    name: String::new(),
+                    document: browse_core::DocumentId(2),
+                },
+            ])
+        }
+        async fn navigate(&self, _: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            Err(browse_core::DriverError::Unsupported("navigate"))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("reload"))
+        }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> {
+            Ok(false)
+        }
+        async fn evaluate(&self, realm: &browse_core::Realm, _: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            let doc = if realm.frame.as_str() == "sub" { browse_core::DocumentId(2) } else { browse_core::DocumentId(1) };
+            Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                realm.frame.clone(),
+                browse_core::World::Isolated,
+                doc,
+                format!("helpers-{}", realm.frame.as_str()),
+            ))))
+        }
+        async fn call(
+            &self,
+            on: &browse_core::Receiver,
+            declaration: &str,
+            _: &[browse_core::Arg],
+            _: browse_core::CallOptions,
+        ) -> browse_core::Eval {
+            match on {
+                browse_core::Receiver::Ref(_) => {
+                    if declaration.contains("this.parses(") {
+                        if matches!(self.behavior, SubframeBehavior::StaleDuringParses) {
+                            let _ = self.events.send(browse_core::PageEvent::Committed {
+                                frame: browse_core::FrameId::from("sub"),
+                                document: browse_core::DocumentId(3),
+                                navigation: None,
+                                url: "https://pay.example/step2".into(),
+                                name: String::new(),
+                            });
+                            return Err(browse_core::DriverError::Stale);
+                        }
+                        return Ok(Ok(browse_core::Evaluated::Json(json!(true))));
+                    }
+                    if declaration.contains("this.query(") {
+                        return Ok(Ok(browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                            browse_core::FrameId::from("main"),
+                            browse_core::World::Isolated,
+                            browse_core::DocumentId(1),
+                            "iframe-el",
+                        ))));
+                    }
+                    Ok(Ok(browse_core::Evaluated::Json(Value::Null)))
+                }
+                browse_core::Receiver::Global(realm) if realm.frame.as_str() == "sub" => {
+                    self.subframe_evals.fetch_add(1, Ordering::SeqCst);
+                    match self.behavior {
+                        SubframeBehavior::Hang => std::future::pending().await,
+                        SubframeBehavior::StaleAfterCommit => {
+                            let _ = self.events.send(browse_core::PageEvent::Committed {
+                                frame: browse_core::FrameId::from("sub"),
+                                document: browse_core::DocumentId(3),
+                                navigation: None,
+                                url: "https://pay.example/step2".into(),
+                                name: String::new(),
+                            });
+                            Err(browse_core::DriverError::Stale)
+                        }
+                        SubframeBehavior::StaleWithoutEvent => Err(browse_core::DriverError::Stale),
+                        SubframeBehavior::StaleDuringParses => {
+                            Ok(Ok(browse_core::Evaluated::Json(json!({ "value": "replayed-into-new-doc" }))))
+                        }
+                        SubframeBehavior::ReturnAfterCommit => {
+                            let _ = self.events.send(browse_core::PageEvent::Committed {
+                                frame: browse_core::FrameId::from("sub"),
+                                document: browse_core::DocumentId(3),
+                                navigation: None,
+                                url: "https://pay.example/step2".into(),
+                                name: String::new(),
+                            });
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok(Ok(browse_core::Evaluated::Json(json!({ "value": "ok" }))))
+                        }
+                    }
+                }
+                browse_core::Receiver::Global(_) => Ok(Ok(browse_core::Evaluated::Json(json!({ "value": null })))),
+            }
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
+            Ok(Some(browse_core::FrameId::from("sub")))
+        }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn key(&self, _: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn insert_text(&self, _: &str) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _: (f64, f64),
+            _: (f64, f64),
+            _: &[browse_core::PointerStep],
+            _: browse_core::Modifiers,
+        ) -> browse_core::DriverResult<browse_core::DragOutcome> {
+            Ok(browse_core::DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> {
+            Ok(())
+        }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(browse_core::DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(browse_core::DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver {
+            self
+        }
+    }
+
+    fn eval_ctx(driver: Arc<FakeIframeDriver>) -> (ToolContext, Arc<dyn Tool>) {
+        let browser = Arc::new(browse_core::testing::SingleTabBrowser::new(driver));
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+        let eval_tool = tools().into_iter().find(|t| t.spec().name == "eval").unwrap();
+        (ctx, eval_tool)
+    }
+
+    #[tokio::test]
+    async fn subframe_eval_aborts_promptly_on_subframe_commit_and_detach() {
+        // 1. Committed event for subframe aborts a pending promise well before the 15 s timeout.
+        let events = tokio::sync::broadcast::channel(16).0;
+        let driver = Arc::new(FakeIframeDriver {
+            events: events.clone(),
+            behavior: SubframeBehavior::Hang,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let tx = events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx.send(browse_core::PageEvent::Committed {
+                frame: browse_core::FrameId::from("sub"),
+                document: browse_core::DocumentId(3),
+                navigation: None,
+                url: "https://pay.example/step2".into(),
+                name: String::new(),
+            });
+        });
+        let started = std::time::Instant::now();
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "new Promise(() => {})", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error, "expected subframe navigation error");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        let text = text_of(&output);
+        assert!(text.contains("iframe navigated to https://pay.example/step2"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
+
+        // 2. FrameDetached event for subframe aborts promptly with a removed/navigated error.
+        let events = tokio::sync::broadcast::channel(16).0;
+        let driver = Arc::new(FakeIframeDriver {
+            events: events.clone(),
+            behavior: SubframeBehavior::Hang,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let tx = events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx.send(browse_core::PageEvent::FrameDetached(browse_core::FrameId::from("sub")));
+        });
+        let started = std::time::Instant::now();
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "new Promise(() => {})", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error, "expected subframe detached error");
+        assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+        let text = text_of(&output);
+        assert!(text.contains("iframe was removed or navigated away"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn subframe_eval_never_retries_after_stale_and_keeps_raced_sync_value() {
+        // 1. Stale error accompanied by subframe commit must NOT silently re-run the eval in the new iframe document.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::StaleAfterCommit,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "new Promise(() => {})", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        let text = text_of(&output);
+        assert!(text.contains("iframe navigated to https://pay.example/step2"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1, "must never retry after subframe navigation");
+
+        // 2. A synchronous return value arriving right after commit still succeeds during the 100 ms grace period.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::ReturnAfterCommit,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "location.href = '/step2'; return 'ok'", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(!output.is_error, "{}", text_of(&output));
+        assert_eq!(text_of(&output), "\"ok\"");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1);
+
+        // 3. Navigation interrupting compilation (parses) must abort immediately and NEVER dispatch user code into
+        // the replacement document.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::StaleDuringParses,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "1 + 1", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error, "expected navigation error during compilation, got: {}", text_of(&output));
+        let text = text_of(&output);
+        assert!(text.contains("iframe navigated to https://pay.example/step2"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 0, "must never dispatch user code into replacement document");
+
+        // 4. Stale response on an already-dispatched iframe eval with NO navigation event arriving must fail in < 1 s
+        // and must NEVER replay the eval.
+        let driver = Arc::new(FakeIframeDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            behavior: SubframeBehavior::StaleWithoutEvent,
+            subframe_evals: AtomicUsize::new(0),
+        });
+        let (ctx, eval_tool) = eval_ctx(driver.clone());
+        let started = std::time::Instant::now();
+        let output = eval_tool
+            .call(ctx, json!({ "tab": 1, "frame": "iframe.waybox-iframe", "expression": "sideEffect()", "timeout": 15000 }))
+            .await
+            .unwrap();
+        assert!(output.is_error);
+        assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+        let text = text_of(&output);
+        assert!(text.contains("iframe"), "{text}");
+        assert_eq!(driver.subframe_evals.load(Ordering::SeqCst), 1, "must never replay an already-dispatched iframe eval");
+    }
+    struct TrackingEvictBrowser {
+        driver: Arc<dyn TabDriver>,
+        state: Arc<TabState>,
+    }
+
+    #[async_trait]
+    impl Browser for TrackingEvictBrowser {
+        async fn open_tab(&self, _url: Option<&str>, _options: &TabOptions) -> anyhow::Result<TabInfo> {
+            Ok(TabInfo::simple(1))
+        }
+        async fn tabs(&self) -> anyhow::Result<Vec<TabInfo>> {
+            Ok(vec![TabInfo::simple(1)])
+        }
+        async fn close_tab(&self, _tab: TabId) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn tab_driver(&self, _tab: TabId) -> anyhow::Result<Arc<dyn TabDriver>> {
+            Ok(self.driver.clone())
+        }
+        async fn state(&self, _tab: TabId) -> anyhow::Result<Arc<TabState>> {
+            Ok(self.state.clone())
+        }
+        async fn handoff(&self, _tab: TabId, _message: &str) -> anyhow::Result<HandoffResult> {
+            unreachable!()
+        }
+        async fn human_input(&self, _tab: TabId) -> bool {
+            false
+        }
+        async fn read_only(&self, _tab: TabId) -> bool {
+            false
+        }
+    }
+
+    struct ProtectedFlowDriver {
+        events: tokio::sync::broadcast::Sender<browse_core::PageEvent>,
+        log: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+        interrupt_first_fill: std::sync::atomic::AtomicBool,
+        interrupt_first_focus: std::sync::atomic::AtomicBool,
+        protected_nav: bool,
+        redirect_mismatch: bool,
+    }
+
+    #[async_trait]
+    impl browse_core::CaptureDriver for ProtectedFlowDriver {
+        async fn console(&self) -> browse_core::DriverResult<browse_core::Subscription<browse_core::ConsoleEvent>> {
+            Err(browse_core::DriverError::Unsupported("console"))
+        }
+        async fn network(&self, _: browse_core::NetworkOptions) -> browse_core::DriverResult<browse_core::Subscription<browse_core::NetworkEvent>> {
+            Err(browse_core::DriverError::Unsupported("network"))
+        }
+        async fn body(&self, _: &browse_core::RequestId, _: browse_core::BodyKind) -> browse_core::DriverResult<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    #[async_trait]
+    impl TabDriver for ProtectedFlowDriver {
+        fn events(&self) -> tokio::sync::broadcast::Receiver<browse_core::PageEvent> {
+            self.events.subscribe()
+        }
+        async fn frames(&self) -> browse_core::DriverResult<Vec<browse_core::Frame>> {
+            Ok(vec![browse_core::Frame {
+                id: browse_core::FrameId::from("main"),
+                parent: None,
+                url: "https://login.example/".into(),
+                name: String::new(),
+                document: browse_core::DocumentId(1),
+            }])
+        }
+        async fn navigate(&self, url: &str, _: Option<&str>) -> browse_core::DriverResult<Option<browse_core::NavigationId>> {
+            let nav = browse_core::NavigationId::from("nav-passkey");
+            let committed_nav = if self.redirect_mismatch {
+                browse_core::NavigationId::from("nav-302-redirect")
+            } else {
+                nav.clone()
+            };
+            let _ = self.events.send(browse_core::PageEvent::NavigationStarted {
+                frame: browse_core::FrameId::from("main"),
+                url: url.into(),
+                navigation: Some(committed_nav.clone()),
+            });
+            let _ = self.events.send(browse_core::PageEvent::Committed {
+                frame: browse_core::FrameId::from("main"),
+                url: url.into(),
+                document: browse_core::DocumentId(2),
+                navigation: Some(committed_nav),
+                name: String::new(),
+            });
+            Ok(Some(nav))
+        }
+        async fn reload(&self, _: bool) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn traverse_history(&self, _: i32) -> browse_core::DriverResult<bool> { Ok(false) }
+        async fn evaluate(&self, realm: &browse_core::Realm, expr: &str, _: browse_core::CallOptions) -> browse_core::Eval {
+            if expr == "navigator.platform" {
+                return Ok(Ok(browse_core::Evaluated::Json(json!("MacIntel"))));
+            }
+            if self.protected_nav {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
+            Ok(Ok(browse_core::Evaluated::Object(browse_core::RemoteRef::new(
+                realm.frame.clone(),
+                browse_core::World::Isolated,
+                browse_core::DocumentId(1),
+                "helpers",
+            ))))
+        }
+        async fn call(
+            &self,
+            _: &browse_core::Receiver,
+            decl: &str,
+            _: &[browse_core::Arg],
+            _: browse_core::CallOptions,
+        ) -> browse_core::Eval {
+            let allowed = browse_core::protected_ui_eviction_allowed(1);
+            let op = decl
+                .split("this.")
+                .nth(1)
+                .and_then(|s| s.split('(').next())
+                .unwrap_or("call");
+            self.log.lock().unwrap().push((op.to_string(), allowed));
+            if self.protected_nav && op == "frameInfo" {
+                return Err(browse_core::DriverError::Protocol("Another extension's popup (a password manager or passkey prompt, maybe) is covering the page in tab 1.".into()));
+            }
+            let el = || {
+                browse_core::Evaluated::Node(browse_core::RemoteRef::new(
+                    browse_core::FrameId::from("main"),
+                    browse_core::World::Isolated,
+                    browse_core::DocumentId(1),
+                    "el",
+                ))
+            };
+            match op {
+                "query" => Ok(Ok(el())),
+                "describe" => Ok(Ok(browse_core::Evaluated::Json(json!({ "role": "textbox", "name": "Email" })))),
+                "kind" => Ok(Ok(browse_core::Evaluated::Json(json!("input")))),
+                "checkStates" => Ok(Ok(browse_core::Evaluated::Json(json!("ok")))),
+                "point" | "scrollAndPoint" => Ok(Ok(browse_core::Evaluated::Json(json!({ "ok": true, "x": 10.0, "y": 10.0 })))),
+                "isLoginField" | "isSecret" | "isTextEntry" => Ok(Ok(browse_core::Evaluated::Json(json!(false)))),
+                "focusForTyping" => {
+                    if self.interrupt_first_focus.swap(false, Ordering::SeqCst) {
+                        return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                    }
+                    Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
+                }
+                "isFocused" => Ok(Ok(browse_core::Evaluated::Json(json!(true)))),
+                "fill" => {
+                    if self.interrupt_first_fill.swap(false, Ordering::SeqCst) {
+                        return Err(browse_core::DriverError::Protocol(format!("Runtime.callFunctionOn {}", snapshot::INTERRUPTED_COMMAND)));
+                    }
+                    Ok(Ok(browse_core::Evaluated::Json(json!("ok"))))
+                }
+                _ => Ok(Ok(browse_core::Evaluated::Json(json!({})))),
+            }
+        }
+        async fn release(&self, _: Vec<browse_core::RemoteRef>) {}
+        async fn adopt(&self, _: &browse_core::RemoteRef, _: browse_core::World) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("adopt"))
+        }
+        async fn frame_element(&self, _: &browse_core::FrameId) -> browse_core::DriverResult<browse_core::RemoteRef> {
+            Err(browse_core::DriverError::Unsupported("frame_element"))
+        }
+        async fn content_frame(&self, _: &browse_core::RemoteRef) -> browse_core::DriverResult<Option<browse_core::FrameId>> {
+            Ok(None)
+        }
+        async fn set_files(&self, _: &browse_core::RemoteRef, _: &[std::path::PathBuf]) -> browse_core::DriverResult<()> {
+            Err(browse_core::DriverError::Unsupported("set_files"))
+        }
+        async fn pointer(&self, _: browse_core::PointerEvent) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn key(&self, event: browse_core::KeyEvent) -> browse_core::DriverResult<()> {
+            self.log.lock().unwrap().push((format!("key:{}", event.key), browse_core::protected_ui_eviction_allowed(1)));
+            Ok(())
+        }
+        async fn insert_text(&self, text: &str) -> browse_core::DriverResult<()> {
+            self.log.lock().unwrap().push((format!("insert:{text}"), browse_core::protected_ui_eviction_allowed(1)));
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _: (f64, f64),
+            _: (f64, f64),
+            _: &[browse_core::PointerStep],
+            _: browse_core::Modifiers,
+        ) -> browse_core::DriverResult<DragOutcome> {
+            Ok(DragOutcome::NotDraggable)
+        }
+        async fn answer_dialog(&self, _: bool, _: Option<&str>) -> browse_core::DriverResult<()> { Ok(()) }
+        async fn viewport(&self) -> browse_core::DriverResult<browse_core::Viewport> {
+            Err(browse_core::DriverError::Unsupported("viewport"))
+        }
+        async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
+            Err(browse_core::DriverError::Unsupported("screenshot"))
+        }
+        fn capture(&self) -> &dyn browse_core::CaptureDriver { self }
+    }
+
+    /// Issue #586: `fill` and `type` arm eviction only AFTER initial resolve/reachability, retry on
+    /// `INTERRUPTED_COMMAND`, and drop eviction BEFORE `submit: true` presses Enter.
+    #[tokio::test]
+    async fn fill_and_type_arm_eviction_only_during_input_and_disarm_before_submit() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(true),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            protected_nav: false,
+            redirect_mismatch: false,
+        });
+        let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
+        let ctx = ToolContext { browser, file_roots: Vec::new() };
+
+        // 1. fill with submit: true — first fill interrupted by autofill, retried with eviction armed, Enter disarmed.
+        let fill_tool = tools().into_iter().find(|t| t.spec().name == "fill").unwrap();
+        let out = fill_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "value": "u@e.com", "submit": true })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, a)| *a), Some(false), "initial resolve must run without eviction: {entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "clickPoint" || op == "hitTest").map(|(_, a)| *a), Some(false), "ensure_reachable must run without eviction: {entries:?}");
+        let fills: Vec<bool> = entries.iter().filter(|(op, _)| op == "fill").map(|(_, a)| *a).collect();
+        assert_eq!(fills, vec![true, true], "both initial fill and INTERRUPTED_COMMAND retry run with eviction: {entries:?}");
+        let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
+        assert!(!enters.is_empty() && enters.iter().all(|&a| !a), "submit Enter must run without eviction: {entries:?}");
+        assert!(!browse_core::protected_ui_eviction_allowed(1));
+
+        // 2. type with selector + submit: true — resolve off, focus/retry/type on, Enter off.
+        log.lock().unwrap().clear();
+        let type_tool = tools().into_iter().find(|t| t.spec().name == "type").unwrap();
+        let out = type_tool.call(ctx.clone(), json!({ "tab": 1, "selector": "#email", "text": "a", "submit": true })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        assert_eq!(entries.iter().find(|(op, _)| op == "query").map(|(_, a)| *a), Some(false), "{entries:?}");
+        let focuses: Vec<bool> = entries.iter().filter(|(op, _)| op == "focusForTyping").map(|(_, a)| *a).collect();
+        assert_eq!(focuses, vec![true, true], "focus retry runs with eviction: {entries:?}");
+        assert_eq!(entries.iter().find(|(op, _)| op == "key:a").map(|(_, a)| *a), Some(true), "{entries:?}");
+        let enters: Vec<bool> = entries.iter().filter(|(op, _)| op == "key:Enter").map(|(_, a)| *a).collect();
+        assert!(!enters.is_empty() && enters.iter().all(|&a| !a), "submit Enter must run without eviction: {entries:?}");
+
+        // 3. press({ selector, key: "Escape" }) retries focus_target once on INTERRUPTED_COMMAND while eviction is armed.
+        log.lock().unwrap().clear();
+        let driver_esc = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(true),
+            protected_nav: false,
+            redirect_mismatch: false,
+        });
+        let ctx_esc = ToolContext {
+            browser: Arc::new(TrackingEvictBrowser { driver: driver_esc, state: Arc::new(TabState::default()) }),
+            file_roots: Vec::new(),
+        };
+        let press_tool = tools().into_iter().find(|t| t.spec().name == "press").unwrap();
+        let out = press_tool.call(ctx_esc, json!({ "tab": 1, "selector": "#email", "key": "Escape" })).await.unwrap();
+        assert!(!out.is_error, "{}", text_of(&out));
+        let entries = log.lock().unwrap().clone();
+        let focuses: Vec<bool> = entries.iter().filter(|(op, _)| op == "focusForTyping").map(|(_, a)| *a).collect();
+        assert_eq!(focuses, vec![true, true], "Escape with target must retry focusForTyping: {entries:?}");
+        assert!(entries.iter().any(|(op, a)| op == "key:Escape" && *a), "{entries:?}");
+
+        // 4. Bare `type` on an already-cached page must probe frameInfo without eviction first and fail without typing
+        //    if a pre-existing prompt blocks the page.
+        let log_blocked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let driver_blocked = Arc::new(ProtectedFlowDriver {
+            events: tokio::sync::broadcast::channel(16).0,
+            log: log_blocked.clone(),
+            interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+            interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+            protected_nav: true,
+            redirect_mismatch: false,
+        });
+        let state = Arc::new(TabState::default());
+        let browser_blocked = Arc::new(TrackingEvictBrowser { driver: driver_blocked, state });
+        let ctx_blocked = ToolContext { browser: browser_blocked, file_roots: Vec::new() };
+        // Seed cached TabPage (so `type` does not run TabPage::attach), then call bare `type`.
+        let _ = open_tab(&ctx_blocked, 1).await.unwrap();
+        let out = type_tool.call(ctx_blocked, json!({ "tab": 1, "text": "secret" })).await.unwrap();
+        assert!(out.is_error, "bare type must fail when probe hits protected UI: {}", text_of(&out));
+        assert!(text_of(&out).contains("Another extension's popup"), "{}", text_of(&out));
+        let blocked_entries = log_blocked.lock().unwrap().clone();
+        assert!(blocked_entries.iter().all(|(op, a)| !op.starts_with("key:") && !*a), "must send zero keystrokes and never arm eviction: {blocked_entries:?}");
+    }
+
+    /// Issue #586: `navigate` / `wait_lifecycle` returns early with a `warning` instead of stalling 30 s when a
+    /// passkey prompt detaches the debugger before `Page.loadEventFired` — including after a 302 redirect whose
+    /// `loaderId` no longer matches `Page.navigate`'s initial navigation id.
+    #[tokio::test]
+    async fn navigate_returns_early_with_warning_when_passkey_prompt_blocks_mid_load() {
+        for (wait_until, redirect_mismatch) in [("load", false), ("settle", false), ("load", true), ("settle", true)] {
+            let driver = Arc::new(ProtectedFlowDriver {
+                events: tokio::sync::broadcast::channel(16).0,
+                log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                interrupt_first_fill: std::sync::atomic::AtomicBool::new(false),
+                interrupt_first_focus: std::sync::atomic::AtomicBool::new(false),
+                protected_nav: true,
+                redirect_mismatch,
+            });
+            let browser = Arc::new(TrackingEvictBrowser { driver, state: Arc::new(TabState::default()) });
+            let ctx = ToolContext { browser, file_roots: Vec::new() };
+            let nav_tool = tools().into_iter().find(|t| t.spec().name == "navigate").unwrap();
+            let started = std::time::Instant::now();
+            let out = nav_tool
+                .call(ctx, json!({ "tab": 1, "url": "https://login.example/passkey", "waitUntil": wait_until, "timeout": 30000 }))
+                .await
+                .unwrap();
+            assert!(!out.is_error, "{wait_until} (redirect={redirect_mismatch}): {}", text_of(&out));
+            assert!(started.elapsed() < Duration::from_secs(3), "{wait_until} (redirect={redirect_mismatch}) stalled for {:?}", started.elapsed());
+            let parsed: Value = serde_json::from_str(&text_of(&out)).unwrap();
+            assert!(
+                parsed["warning"].as_str().is_some_and(|w| w.contains("Another extension's popup")),
+                "{wait_until} (redirect={redirect_mismatch}): expected protected-ui warning, got {parsed}"
+            );
+        }
     }
 }
