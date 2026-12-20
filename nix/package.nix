@@ -8,7 +8,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "agent-browser";
-  version = "0.7.0";
+  version = "0.8.0";
 
   src = lib.fileset.toSource {
     root = ../.;
