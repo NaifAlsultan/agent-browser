@@ -197,8 +197,12 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
                         let started = std::time::Instant::now();
                         let result = handler.call(&name, arguments, &session).await;
                         crate::debug!("tool.call", name = name, session = session, ms = started.elapsed().as_millis(), error = result.is_error);
-                        if calls_done.lock().unwrap().remove(&key).is_none() {
-                            return;
+                        {
+                            let mut calls = calls_done.lock().unwrap();
+                            if calls.get(&key).is_none_or(|call| call.id() != tokio::task::id()) {
+                                return;
+                            }
+                            calls.remove(&key);
                         }
                         let mut value = serde_json::to_value(result).unwrap_or(Value::Null);
                         if modern && let Value::Object(object) = &mut value {
@@ -207,7 +211,10 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
                         let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "result": value }));
                     }
                 });
-                calls.insert(key, task.abort_handle());
+                // A reused id replaces the call still running under it, which can no longer be answered.
+                if let Some(previous) = calls.insert(key, task.abort_handle()) {
+                    previous.abort();
+                }
             }
             "resources/list" => {
                 let resources =
@@ -360,6 +367,17 @@ mod tests {
         client.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 7, "reason": "user" } })).await;
         let answer = client.receive().await;
         assert_eq!(answer["id"], 8, "only the call that wasn't cancelled answers: {answer}");
+        client.send(json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" })).await;
+        assert_eq!(client.receive().await["id"], 9);
+    }
+
+    #[tokio::test]
+    async fn a_reused_id_answers_the_newer_call_once() {
+        let mut client = Client::start();
+        client.send(json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "echo", "arguments": { "sleep": 200, "n": 1 } } })).await;
+        client.send(json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "echo", "arguments": { "sleep": 400, "n": 2 } } })).await;
+        let answer = client.receive().await;
+        assert!(answer["result"]["content"][0]["text"].as_str().unwrap().contains("\"n\":2"), "{answer}");
         client.send(json!({ "jsonrpc": "2.0", "id": 9, "method": "ping" })).await;
         assert_eq!(client.receive().await["id"], 9);
     }
