@@ -11,6 +11,7 @@ mod profiles;
 mod sessions;
 mod temp;
 mod tools;
+mod validate;
 mod xvfb;
 
 use std::sync::Arc;
@@ -54,6 +55,11 @@ impl mcp::Handler for App {
         let Some(tool) = self.tools.iter().find(|tool| tool.spec().name == name).cloned() else {
             return ToolOutput::error(format!("Unknown tool {name:?}."));
         };
+        let spec = tool.spec();
+        let ignored = match validate::arguments(&spec, &arguments) {
+            Ok(note) => note,
+            Err(message) => return ToolOutput::error(message),
+        };
         let listing = name == tools::TABS && arguments.get("action").and_then(Value::as_str).unwrap_or("list") == "list";
         if listing && !self.sessions.has(session) {
             return ToolOutput::text(r#"{"tabs":[]}"#);
@@ -64,7 +70,16 @@ impl mcp::Handler for App {
         };
         let ctx = ToolContext { browser: Arc::new(lease.browser.clone()), file_roots: vec!["/".into()] };
         let mut output = tool.call(ctx, arguments).await.unwrap_or_else(|error| ToolOutput::error(format!("{error:#}")));
-        if tool.spec().output_schema.is_some() {
+        if output.is_error
+            && let Some(note) = ignored
+        {
+            // An argument the call ignored is often the one it needed under another name.
+            match output.content.iter_mut().rev().find_map(|c| if let Content::Text { text } = c { Some(text) } else { None }) {
+                Some(text) => text.push_str(&format!("\n\n{note}")),
+                None => output.content.push(Content::Text { text: note }),
+            }
+        }
+        if spec.output_schema.is_some() {
             structure(&mut output);
         }
         if let Some(notice) = &lease.notice {
