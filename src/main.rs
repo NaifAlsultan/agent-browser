@@ -5,6 +5,7 @@ mod config;
 mod log;
 mod mcp;
 mod net;
+mod order;
 mod process;
 mod profiles;
 mod sessions;

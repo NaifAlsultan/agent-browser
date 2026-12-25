@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
+use crate::order::TabOrder;
 use crate::sessions::DEFAULT_KEY;
 
 pub const NAME: &str = "agent-browser";
@@ -117,6 +118,7 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
         let _ = out.send(json!({ "jsonrpc": "2.0", "id": id, "result": result }));
     };
     let calls: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> = Arc::default();
+    let order: Arc<TabOrder> = Arc::default();
     let mut modern = false;
     let mut skills = false;
     let mut lines = input.lines();
@@ -189,13 +191,16 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
                 let arguments = params.get("arguments").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
                 let session = session_of(&params, &meta_key);
                 let key = id.to_string();
+                let ticket = order.enqueue(&session, &name, &arguments);
                 let (handler, out, calls_done) = (handler.clone(), out.clone(), calls.clone());
                 let mut calls = calls.lock().unwrap();
                 let task = tokio::spawn({
                     let key = key.clone();
                     async move {
+                        ticket.wait().await;
                         let started = std::time::Instant::now();
                         let result = handler.call(&name, arguments, &session).await;
+                        drop(ticket);
                         crate::debug!("tool.call", name = name, session = session, ms = started.elapsed().as_millis(), error = result.is_error);
                         {
                             let mut calls = calls_done.lock().unwrap();
@@ -391,6 +396,16 @@ mod tests {
         assert_eq!(client.receive().await["id"], 2);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(client.receive().await["id"], 1);
+    }
+
+    #[tokio::test]
+    async fn calls_for_one_tab_run_in_the_order_they_arrived() {
+        let mut client = Client::start();
+        client.send(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "echo", "arguments": { "tab": 1, "sleep": 300 } } })).await;
+        client.send(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "echo", "arguments": { "tab": 1 } } })).await;
+        client.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "echo", "arguments": { "tab": 2 } } })).await;
+        let answers: Vec<Value> = vec![client.receive().await["id"].clone(), client.receive().await["id"].clone(), client.receive().await["id"].clone()];
+        assert_eq!(answers, [json!(3), json!(1), json!(2)]);
     }
 
     #[test]
