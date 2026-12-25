@@ -28,7 +28,7 @@ const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_SERVER: &str = "io.modelcontextprotocol/serverInfo";
 const META_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 /// The Skills extension (SEP-2640): a client that declares it gets the instructions as one skill instead of as
-/// `instructions`; every other client gets `instructions` and no skill.
+/// `instructions`. Every other client gets `instructions`, and can still read the skill as a resource.
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const SKILL_URI: &str = "skill://agent-browser/SKILL.md";
 const SKILL_DESCRIPTION: &str = "How to browse the web with agent-browser's tools: tabs, snapshot refs, verifying each step, bot checks and closing the browser. Read it before using agent-browser's tools.";
@@ -66,10 +66,9 @@ fn declares_skills(capabilities: &Value) -> bool {
     capabilities.get("extensions").and_then(|extensions| extensions.get(SKILLS)).is_some_and(|skills| !skills.is_null())
 }
 
-/// Our capabilities: tools, plus for a client that loads skills, the resources its skill is read through and the
-/// extension.
+/// Our capabilities: tools and resources (the skill), plus the extension for a client that loads skills.
 fn capabilities(tools: Value, skills: bool) -> Value {
-    if skills { json!({ "tools": tools, "resources": {}, "extensions": { SKILLS: {} } }) } else { json!({ "tools": tools }) }
+    if skills { json!({ "tools": tools, "resources": {}, "extensions": { SKILLS: {} } }) } else { json!({ "tools": tools, "resources": {} }) }
 }
 
 /// The skill's SKILL.md: frontmatter, then the instructions other clients get.
@@ -222,12 +221,11 @@ pub async fn serve(input: impl AsyncBufRead + Unpin, output: impl AsyncWrite + U
                 }
             }
             "resources/list" => {
-                let resources =
-                    if skills { json!([{ "uri": SKILL_URI, "name": NAME, "description": SKILL_DESCRIPTION, "mimeType": "text/markdown" }]) } else { json!([]) };
+                let resources = json!([{ "uri": SKILL_URI, "name": NAME, "description": SKILL_DESCRIPTION, "mimeType": "text/markdown" }]);
                 reply(&out, id, if modern { listed(json!({ "resources": resources })) } else { json!({ "resources": resources }) });
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
-                Some(SKILL_URI) if skills => {
+                Some(SKILL_URI) => {
                     let result = json!({ "contents": [{ "uri": SKILL_URI, "mimeType": "text/markdown", "text": skill_file() }] });
                     reply(&out, id, if modern { listed(result) } else { result });
                 }
@@ -314,6 +312,8 @@ mod tests {
         let text: Value = serde_json::from_str(call["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(text, json!({ "name": "echo", "arguments": { "x": 1 }, "session": "ses_1" }));
         assert!(call["result"].get("isError").is_none());
+        client.send(json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": SKILL_URI } })).await;
+        assert!(client.receive().await["result"]["contents"][0]["text"].as_str().unwrap().contains(INSTRUCTIONS.trim_end()), "every client can read the skill");
     }
 
     #[tokio::test]
