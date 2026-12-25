@@ -167,6 +167,29 @@
     const r = element.getBoundingClientRect()
     return { x: r.left, y: r.top, width: r.width, height: r.height }
   }
+  // Rows of lookalike refs (one "Delete" button per row): for each element, the highest ancestor below body that holds
+  // it and no other lookalike, with its text. A list drawn by index keeps its row elements and writes the next item into
+  // them, so the button reads the same while its row now reads as another row did. Rows with very long text are skipped
+  // (the lookalikes sit far apart).
+  const ROW_TEXT_MAX = 2000
+  const rowText = (row) => (row.textContent || "").replace(/\s+/g, " ").trim()
+  const lookalikeRows = (elements) => {
+    const counts = new Map()
+    for (const element of elements) {
+      for (let parent = element.parentElement; parent && parent !== document.body; parent = parent.parentElement) {
+        counts.set(parent, (counts.get(parent) ?? 0) + 1)
+      }
+    }
+    return elements.map((element) => {
+      let row = null
+      for (let parent = element.parentElement; parent && parent !== document.body && counts.get(parent) === 1; parent = parent.parentElement) {
+        row = parent
+      }
+      if (!row) return null
+      const text = rowText(row)
+      return text.length > ROW_TEXT_MAX ? null : { row: new WeakRef(row), text }
+    })
+  }
 
   return {
     inj: undefined,
@@ -288,19 +311,82 @@
     // shows part of the page), the refs it didn't show keep the elements they meant, never looked up again.
     rememberRefs(refs, merge) {
       const kept = new Map()
+      const keptRows = new Map()
+      const keptTwins = new Set()
       for (const [id, ref] of merge ? this.refElements ?? [] : []) {
+        // A ref that had lookalikes stays remembered even once its element is collected: it never falls back to them.
+        const twin = this.refTwins?.has(id)
+        if (twin) keptTwins.add(id)
         // Keep disconnected WeakRefs too so refResolve still sees the original element was replaced.
-        if (ref.deref()) kept.set(id, ref)
+        if (!twin && !ref.deref()) continue
+        kept.set(id, ref)
+        if (this.refRows?.has(id)) keptRows.set(id, this.refRows.get(id))
       }
       this.refElements = kept
+      this.refRows = keptRows
+      this.refTwins = keptTwins
+      // This snapshot's refs that share a role and name with another of its refs, by role and name.
+      const lookalikes = new Map()
+      // Whether the page has more than one visible element with a ref's tag, role and name, so a snapshot scoped to part
+      // of the page (within, find) still knows its ref had lookalikes elsewhere. Counted once per tag and role, checking
+      // the role before the costlier visibility and name, and stopping at 2. Lookalikes inside shadow roots aren't seen.
+      const pageNames = new Map()
+      const naming = createNaming()
+      const hasPageTwin = (element, role, name) => {
+        const key = `${element.localName}\n${role}`
+        if (!pageNames.has(key)) {
+          const counts = new Map()
+          for (const other of document.querySelectorAll(element.localName)) {
+            if (naming.roleFor(other) !== role || hiddenFromAria(other)) continue
+            const otherName = naming.identityNameFor(other, role) ?? ""
+            counts.set(otherName, Math.min(2, (counts.get(otherName) ?? 0) + 1))
+          }
+          pageNames.set(key, counts)
+        }
+        return (pageNames.get(key).get(name ?? "") ?? 0) > 1
+      }
       for (const ref of refs) {
         this.refElements.delete(ref.id)
+        this.refRows.delete(ref.id)
+        this.refTwins.delete(ref.id)
         try {
           const { matches } = this.refMatches(ref.role, ref.name, ref.selector)
-          if (matches.length === 1) this.refElements.set(ref.id, new WeakRef(matches[0]))
+          if (matches.length !== 1) continue
+          this.refElements.set(ref.id, new WeakRef(matches[0]))
+          if (ref.role == null) continue
+          if (hasPageTwin(matches[0], ref.role, naming.identityNameFor(matches[0], ref.role))) this.refTwins.add(ref.id)
+          const key = `${ref.role}\n${ref.name ?? ""}`
+          if (!lookalikes.has(key)) lookalikes.set(key, [])
+          lookalikes.get(key).push({ id: ref.id, element: matches[0] })
         } catch {}
       }
+      for (const group of lookalikes.values()) {
+        if (group.length < 2) continue
+        for (const item of group) this.refTwins.add(item.id)
+        const rows = lookalikeRows(group.map((item) => item.element))
+        // Shared by the group's rows: what each row read at the snapshot.
+        const texts = new Set(rows.filter(Boolean).map((row) => row.text))
+        group.forEach((item, index) => {
+          if (rows[index]) this.refRows.set(item.id, { ...rows[index], texts })
+        })
+      }
       return this.refElements.size
+    },
+    // True when the ref's snapshot showed lookalikes of it (one "Delete" per row) and its element has left the page
+    // since. Any lookalike left is another item's, so the ref is gone rather than replaced.
+    refLostTwin(id, remembered) {
+      return Boolean(this.refTwins?.has(id)) && !remembered?.isConnected
+    },
+    // True when the page reused the remembered element of a lookalike ref for another item: the element left its row,
+    // or its row now reads as another row of the group read at the snapshot (the items shifted, as in a list drawn by
+    // index after a delete). Other edits inside the row (a progress label, a timer) don't count.
+    refMoved(id, element) {
+      const entry = this.refRows?.get(id)
+      if (!entry) return false
+      const row = entry.row.deref()
+      if (!row || !row.isConnected || !row.contains(element)) return true
+      const text = rowText(row)
+      return text !== entry.text && entry.texts.has(text)
     },
     // The element, "hidden" (a match exists but is hidden), "none", or "multiple:<count>:<preview>\n<preview>" when
     // browse can't tell which element the ref meant. The remembered element wins while it is in the page; only when
@@ -311,8 +397,10 @@
       if (remembered && remembered.isConnected) {
         if (role == null) return remembered
         if (naming.roleFor(remembered) !== role || (name != null && naming.identityNameFor(remembered, role) !== name)) return "none"
+        if (this.refMoved(id, remembered)) return "none"
         return hiddenFromAria(remembered) ? "hidden" : remembered
       }
+      if (this.refLostTwin(id, remembered)) return "none"
       const { sameRole, matches } = this.refMatches(role, name, selector)
       const preview = (list) => list.slice(0, 4).map((element) => {
         const elementRole = naming.roleFor(element)
@@ -340,8 +428,13 @@
     },
     refStale(id, role, name, selector) {
       const naming = createNaming()
-      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
+      const remembered = this.refElements?.get(id)?.deref()
+      if (remembered && remembered.isConnected && this.refMoved(id, remembered)) {
+        return `ref ${id} is stale: ${role} ${quoted(name ?? "")} is still on the page, but the page reused its row for another item; call snapshot again`
+      }
       const was = `${role} ${quoted(name ?? "")}`
+      if (this.refLostTwin(id, remembered)) return `ref ${id} is stale: ${was} is gone; the page removed or re-rendered it; call snapshot again`
+      const bySelector = selector.includes(" >> ") ? this.queryAll(selector) : Array.from(document.querySelectorAll(selector))
       const current = bySelector.length === 1 ? bySelector[0] : undefined
       const change = current
         ? naming.roleFor(current) === role
@@ -509,6 +602,34 @@
     },
     isFrameOwner(element) {
       return element instanceof HTMLIFrameElement || element instanceof HTMLFrameElement
+    },
+    // A selector for an <iframe> or <frame> in hints, checked to match only it the way browse's selectors read it: by
+    // id, title or name, else its position among the page's frames of that kind. null when none can be trusted.
+    frameSelector(element) {
+      const tag = element.localName
+      // A bare "frame" piece means "enter the frame" in a chain: never suggest one.
+      const base = tag === "frame" ? "css=frame" : tag
+      const only = (selector) => {
+        try {
+          const matches = this.queryAll(selector)
+          return matches.length === 1 && matches[0] === element
+        } catch {
+          return false
+        }
+      }
+      const candidates = []
+      if (element.id && /^[A-Za-z_][\w-]*$/.test(element.id)) candidates.push(`${tag}#${element.id}`)
+      for (const attribute of ["title", "name"]) {
+        const value = element.getAttribute(attribute)
+        if (value) candidates.push(`${tag}[${attribute}=${JSON.stringify(value)}]`)
+      }
+      let all = []
+      try {
+        all = this.queryAll(base)
+      } catch {}
+      const index = all.indexOf(element)
+      if (index >= 0) candidates.push(all.length === 1 ? base : `${base} >> nth=${index}`)
+      return candidates.find(only) ?? null
     },
 
     // Actionability. "ok", "notconnected", or the first missing state: "visible", "enabled", "editable", "stable".
@@ -755,9 +876,11 @@
       for (const id of ids) this.uploads?.delete(id)
     },
     // The focused element, through shadow roots; true when it is `element` (or inside it, for a label's control).
-    isFocused(element) {
+    isFocused(element, requireDocumentFocus = false) {
       let active = document.activeElement
       while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement
+      // A frame can retain its active element after the browser has moved focus elsewhere.
+      if (requireDocumentFocus) return active === element && document.hasFocus()
       return !!active && (active === element || element.contains(active))
     },
     activeElementIsEditable() {

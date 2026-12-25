@@ -999,6 +999,13 @@ pub trait TabDriver: Send + Sync {
         modifiers: Modifiers,
     ) -> DriverResult<DragOutcome>;
     async fn answer_dialog(&self, accept: bool, text: Option<&str>) -> DriverResult<()>;
+    /// Whether the driver reports native `alert`/`confirm`/`prompt` dialogs. One that doesn't (the Firefox
+    /// WebExtension) can't see a dialog that blocks the page, so its calls into that page just time out.
+    fn reports_dialogs(&self) -> bool { true }
+    /// Counts the times the driver lost its attachment to the page and got it back (another extension's popup took
+    /// the debugger). Handles from an earlier attachment may not name the same objects anymore, so callers caching
+    /// them drop them when this changes.
+    fn attachment(&self) -> u64 { 0 }
 
     // --- View ---
 
@@ -1106,6 +1113,8 @@ macro_rules! guarded_tab_driver {
             fn events(&self) -> broadcast::Receiver<PageEvent> { self.inner.events() }
             fn prepare_file_chooser_interception(&self) -> FileChooserArm { self.inner.prepare_file_chooser_interception() }
             fn flushes_move_on_down(&self) -> bool { self.inner.flushes_move_on_down() }
+            fn reports_dialogs(&self) -> bool { self.inner.reports_dialogs() }
+            fn attachment(&self) -> u64 { self.inner.attachment() }
             fn capture(&self) -> &dyn CaptureDriver { self.inner.capture() }
             $(
                 async fn $rname(&self $(, $rarg: $rty)*) $(-> $rret)? {

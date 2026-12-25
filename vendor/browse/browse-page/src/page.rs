@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow, bail};
 use browse_core::{
     Arg as DriverArg, CallOptions, Dialog, DialogKind, DocumentId, DriverError, DriverResult, Evaluated, Frame,
     FrameId, JsError, LoadState, NavigationId, PageEvent, Realm, Receiver, RemoteRef, Returns, TabDriver, TabId,
-    World,
+    ToolContext, World,
 };
 use serde_json::{Value, json};
 use tokio::sync::{broadcast, watch};
@@ -52,6 +52,8 @@ struct WorldCache {
     helpers: RemoteRef,
     injected: bool,
     document: DocumentId,
+    /// The driver's attachment the helpers were made in; after a reattach they may name another object.
+    attachment: u64,
 }
 
 /// An element handle in browse's isolated world of a frame.
@@ -138,6 +140,34 @@ impl Drop for TabPage {
     }
 }
 
+/// Told when a call to a tab whose driver can't see native dialogs (the Firefox WebExtension) timed out.
+pub const UNSEEN_DIALOG: &str = "A native alert, confirm or prompt may be blocking the page: the Firefox WebExtension driver can't see or answer it, and the page stays stuck until it closes. Ask the user to dismiss it in Firefox, or close the tab (tabs close) and open a new one. For pages that open dialogs, connect Firefox over WebDriver BiDi (browse firefox).";
+
+/// `UNSEEN_DIALOG` when the `tab` argument names a tab whose driver doesn't report dialogs.
+async fn unseen_dialog(ctx: &ToolContext, tab: Option<&Value>) -> Option<&'static str> {
+    let tab = ctx.browser.resolve_tab(tab?).ok()?;
+    let driver = tokio::time::timeout(Duration::from_secs(2), ctx.browser.tab_driver(tab)).await.ok()?.ok()?;
+    (!driver.reports_dialogs()).then_some(UNSEEN_DIALOG)
+}
+
+/// The error text of a failed tool call, with `UNSEEN_DIALOG` added to a driver timeout on such a tab.
+pub async fn call_error(ctx: &ToolContext, tab: Option<&Value>, error: anyhow::Error) -> String {
+    let timed_out = error.chain().any(|e| matches!(e.downcast_ref::<DriverError>(), Some(DriverError::Timeout(_))));
+    match if timed_out { unseen_dialog(ctx, tab).await } else { None } {
+        Some(hint) => format!("{error}. {hint}"),
+        None => error.to_string(),
+    }
+}
+
+/// The error text of a tool call that outlived its overall `limit`.
+pub async fn overall_timeout(ctx: &ToolContext, tab: Option<&Value>, name: &str, limit: Duration) -> String {
+    let cause = match unseen_dialog(ctx, tab).await {
+        Some(hint) => format!("the page stopped answering. {hint}"),
+        None => "the browser stopped answering. Try again; if it keeps happening, check the tab".into(), // agent-browser: no relay or extension
+    };
+    format!("{name} did not finish within {} s: {cause}", limit.as_secs())
+}
+
 pub fn driver_error(error: DriverError) -> anyhow::Error {
     match error {
         DriverError::Stale => anyhow::Error::new(StaleContext),
@@ -192,6 +222,11 @@ impl TabPage {
 
     pub fn alive(&self) -> bool {
         !self.pump.is_finished() && !self.shared.state.lock().unwrap().closed
+    }
+
+    /// Changes each time another extension's popup took the debugger and browse attached again.
+    pub fn attachment(&self) -> u64 {
+        self.shared.driver.attachment()
     }
 
     pub fn main_frame(&self) -> String {
@@ -336,7 +371,13 @@ impl TabPage {
             let state = self.shared.state.lock().unwrap();
             (state.dialog.clone(), state.dialog_seq)
         };
-        let dialog = dialog.ok_or_else(|| anyhow!("No dialog is open on this tab."))?;
+        let dialog = match dialog {
+            Some(dialog) => dialog,
+            None if !self.shared.driver.reports_dialogs() => bail!(
+                "browse can't tell whether a dialog is open on this tab: the Firefox WebExtension driver can't see or answer native alert, confirm or prompt dialogs. If calls to this page time out, one may be open: ask the user to dismiss it in Firefox, or close the tab (tabs close) and open a new one. For pages that open dialogs, connect Firefox over WebDriver BiDi (browse firefox)."
+            ),
+            None => bail!("No dialog is open on this tab."),
+        };
         match self.shared.driver.answer_dialog(accept, prompt_text).await {
             Ok(()) => {}
             Err(DriverError::NoDialog) => {
@@ -398,6 +439,7 @@ impl TabPage {
             .frame(frame)
             .ok_or_else(|| anyhow!("The frame is gone (it navigated away or was removed)."))?;
         let realm = Realm { frame: FrameId::from(frame), world: World::Isolated };
+        let attachment = self.shared.driver.attachment();
         let eval_res = tokio::time::timeout(
             Duration::from_secs(10),
             self.guard_dialog(self.shared.driver.evaluate(
@@ -428,16 +470,19 @@ impl TabPage {
                 helpers: helpers.clone(),
                 injected: false,
                 document: DocumentId(info.generation),
+                attachment,
             },
         );
         Ok(helpers)
     }
 
     fn cached_helpers(&self, frame: &str) -> Option<RemoteRef> {
+        let attachment = self.shared.driver.attachment();
         let state = self.shared.state.lock().unwrap();
         let info = state.frames.get(frame)?;
         let world = state.worlds.get(frame)?;
-        if world.document.0 != info.generation {
+        // Another extension's popup took the debugger since: the helpers went with the old attachment.
+        if world.document.0 != info.generation || world.attachment != attachment {
             return None;
         }
         Some(world.helpers.clone())
@@ -1151,6 +1196,8 @@ mod tests {
         late: bool,
         /// The browser shows no dialog: its close was never reported.
         gone: bool,
+        /// The driver can't see native dialogs, as the Firefox WebExtension can't.
+        blind: bool,
     }
 
     #[async_trait::async_trait]
@@ -1244,6 +1291,9 @@ mod tests {
         async fn screenshot(&self, _: browse_core::Screenshot) -> browse_core::DriverResult<browse_core::Image> {
             Err(DriverError::Unsupported("screenshot"))
         }
+        fn reports_dialogs(&self) -> bool {
+            !self.blind
+        }
         fn capture(&self) -> &dyn browse_core::CaptureDriver {
             self
         }
@@ -1251,7 +1301,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_auto_answered_dialog_is_reported_as_auto_even_when_its_close_comes_first() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         page.set_dialog_policy(Some(DialogPolicy::Accept), None);
         let dialog = Dialog { kind: DialogKind::Confirm, message: "Proceed?".into(), default_prompt: String::new(), url: "about:blank".into() };
@@ -1282,7 +1332,7 @@ mod tests {
 
     async fn answer_then_next(late: bool) {
         let confirm = Dialog { kind: DialogKind::Confirm, message: "second".into(), default_prompt: String::new(), url: "about:blank".into() };
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(Some(confirm)), late, gone: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(Some(confirm)), late, gone: false, blind: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         let alert = Dialog { kind: DialogKind::Alert, message: "first".into(), default_prompt: String::new(), url: "about:blank".into() };
         tab.events.send(PageEvent::DialogOpened(alert)).unwrap();
@@ -1308,7 +1358,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dialog_the_browser_no_longer_shows_is_forgotten_when_answering_it() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true, blind: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         tab.events.send(PageEvent::DialogOpened(dialog("lost"))).unwrap();
         assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some()).await);
@@ -1321,7 +1371,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_dialog_the_browser_no_longer_shows_is_forgotten_by_the_auto_policy() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: true, blind: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         page.set_dialog_policy(Some(DialogPolicy::Accept), None);
         tab.events.send(PageEvent::DialogOpened(dialog("lost"))).unwrap();
@@ -1334,7 +1384,7 @@ mod tests {
     #[tokio::test]
     async fn a_dialog_whose_frame_was_removed_counts_as_closed() {
         // The driver reports a close for a dialog whose iframe went away, then the page opens and closes another.
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         tab.events.send(PageEvent::DialogOpened(dialog("framed"))).unwrap();
         assert!(page.wait_until(Duration::from_secs(5), Duration::from_millis(10), |p| p.dialog().is_some()).await);
@@ -1344,8 +1394,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn answering_on_a_driver_that_cannot_see_dialogs_says_so() {
+        for (blind, expected) in [(false, "No dialog is open on this tab."), (true, "can't see or answer native alert, confirm or prompt dialogs")] {
+            let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind });
+            let page = TabPage::attach(1, tab).await.unwrap();
+            let error = page.handle_dialog(true, None).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_close_with_no_dialog_left_to_close_is_ignored() {
-        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false });
+        let tab = Arc::new(EarlyCloseTab { events: broadcast::channel(16).0, next: Mutex::new(None), late: false, gone: false, blind: false });
         let page = TabPage::attach(1, tab.clone()).await.unwrap();
         tab.events.send(PageEvent::DialogClosed { accepted: true }).unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;

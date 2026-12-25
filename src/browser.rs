@@ -418,7 +418,14 @@ impl Browser for AgentBrowser {
     async fn read_only(&self, _tab: TabId) -> bool {
         false
     }
+
+    async fn lab_enabled(&self, _tab: TabId, lab: &str) -> bool {
+        LABS.contains(&lab)
+    }
 }
+
+/// browse's Labs features that are always on here; the rest are always off.
+const LABS: &[&str] = &["hold", "inputFrame", "staleSnapshot"];
 
 /// One tab's CDP: commands on its session (or a child session), and its events.
 pub struct TabCdp {

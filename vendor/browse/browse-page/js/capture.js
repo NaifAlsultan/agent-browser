@@ -88,6 +88,17 @@ const naming = (() => {
             }
             return NodeFilter.FILTER_REJECT;
           }
+          if (typeof HTMLSlotElement < "u" && node instanceof HTMLSlotElement) {
+            for (const assigned of node.assignedNodes({ flatten: !0 }))
+              if (assigned.nodeType === Node.TEXT_NODE)
+                parts.push(assigned.textContent ?? "");
+              else if (assigned instanceof Element) {
+                const display = styleOf(assigned).display, block = display && display !== "inline" && display !== "contents", text = safeText(assigned);
+                parts.push(block && text ? ` ${text} ` : text);
+              }
+            lastBlock = void 0;
+            return NodeFilter.FILTER_REJECT;
+          }
         }
         return NodeFilter.FILTER_ACCEPT;
       }
@@ -104,13 +115,6 @@ const naming = (() => {
         const alt = node.getAttribute("alt");
         if (alt)
           parts.push(` ${alt} `);
-        lastBlock = void 0;
-      } else if (typeof HTMLSlotElement < "u" && node instanceof HTMLSlotElement) {
-        for (const assigned of node.assignedNodes({ flatten: !0 }))
-          if (assigned.nodeType === Node.TEXT_NODE)
-            parts.push(assigned.textContent ?? "");
-          else if (assigned instanceof Element)
-            parts.push(safeText(assigned));
         lastBlock = void 0;
       } else if (node instanceof Element && node.tagName === "BR") {
         parts.push(" ");
@@ -649,7 +653,10 @@ return ((rootOrSettings, locatorSettings, naming) => {
     "slider",
     "spinbutton",
     "treeitem"
-  ]), controlSelector = ["a[href]", "[contenteditable]", ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", "), extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"]), extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"]), isStructuralElement = (element) => {
+  ]), editableSelector = "[contenteditable=''], [contenteditable='true' i], [contenteditable='plaintext-only' i]", isEditingHost = (element) => {
+    const value = element.getAttribute("contenteditable")?.toLowerCase();
+    return value === "" || value === "true" || value === "plaintext-only";
+  }, controlSelector = ["a[href]", editableSelector, ...interactiveTags, ...Array.from(interactiveRoles, (role) => `[role='${role}']`)].join(", "), extraCandidateTags = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "nav", "p"]), extraCandidateRoles = new Set(["heading", "navigation", "alert", "status"]), isStructuralElement = (element) => {
     if (structuralTags.has(element.localName))
       return !0;
     const role = element.getAttribute("role");
@@ -660,7 +667,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     if (local === "a" && element.hasAttribute("href"))
       return !0;
-    if (element.hasAttribute("contenteditable"))
+    if (isEditingHost(element))
       return !0;
     const role = element.getAttribute("role");
     return role !== null && interactiveRoles.has(role);
@@ -672,7 +679,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       return !0;
     if (local === "a" && element.hasAttribute("href"))
       return !0;
-    if (element.hasAttribute("contenteditable"))
+    if (isEditingHost(element))
       return !0;
     const role = element.getAttribute("role");
     return role !== null && (extraCandidateRoles.has(role) || structuralRoles.has(role) || interactiveRoles.has(role));
@@ -833,7 +840,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
   }, coveringElements = new Set, shownNames = new Set, headerSelector = "input, textarea, select, button, [role='searchbox'], [role='combobox'], [role='button'], a[href][aria-label]", headerRoots = autoScopedMain && typeof document.querySelectorAll === "function" ? Array.from(document.querySelectorAll("header, [role='banner']")).filter((h) => isVisible(h) && !root.contains?.(h)) : [], headerCandidateSet = new Set(headerRoots.flatMap((h) => querySelectorAllDeep(h, headerSelector).filter((el) => !el.closest?.("nav, [role='navigation']")))), collapsedNavigation = new Set, nonCollapsibleNavigation = new WeakSet;
   let reservedLists = 0;
   const scopeNote = (() => {
-    if (!autoScopedMain || window.top !== window)
+    if (settings.discardNotes || !autoScopedMain || window.top !== window)
       return;
     const scope = document.body ?? document.documentElement;
     if (!scope)
@@ -970,7 +977,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     }
     if (!isVisible(element))
       continue;
-    const role = roleFor(element), isHeading = role === "heading", isFrame = frameTags.has(element.localName);
+    const isFrame = frameTags.has(element.localName), role = isFrame ? element.localName : roleFor(element), isHeading = role === "heading";
     if (isFrame) {
       const rect = element.getBoundingClientRect();
       if (rect.width < 20 && rect.height < 20)
@@ -982,7 +989,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
       continue;
     if (role === "option" && element.querySelector?.("a[href], button"))
       continue;
-    const isInteractive = isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
+    const isInteractive = !isFrame && isInteractiveElement(element), isSafetyText = role === "alert" || role === "status", isParagraph = element.localName === "p", isStructural = isFrame || !isInteractive && isStructuralElement(element);
     if (isStructural) {
       if (role === "listbox" && (element.getAttribute("aria-label") === "slider" || element.getAttribute("aria-roledescription") === "carousel"))
         continue;
@@ -1044,7 +1051,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
         inActiveOverlay,
         structuralEssential: isStructural && role !== "iframe" && role !== "row" && role !== "listitem" && role !== "code" && (role !== "group" || Boolean(displayName)) && (role !== "list" || reservedLists++ < Math.max(1, Math.floor(settings.maxItems / 10)))
       })
-    }) && displayName) {
+    }) && displayName && !settings.discardNotes) {
       shownNames.add(displayName);
       if (!isFrame && (!isStructural || role === "listitem" || role === "row"))
         coveringElements.add(element);
@@ -1062,36 +1069,53 @@ return ((rootOrSettings, locatorSettings, naming) => {
     ...rest,
     ...interactiveElement ? { selector: cssPath(interactiveElement) } : frameElement ? { selector: frameSelector(frameElement), iframe: !0 } : {}
   }), selected = settings.findAll ? entries.map(finish) : entries.map((entry, index) => ({ entry, index })).sort((left, right) => left.entry.priority - right.entry.priority || left.index - right.index).slice(0, settings.maxItems).sort((left, right) => left.index - right.index).map(({ entry }) => finish(entry)), needsSettle = Boolean(!settings.rootSelector && typeof MutationObserver < "u" && document.body && (Boolean(document.querySelector?.("[aria-busy='true'], .skeleton:not(.no-skeleton)")) || !selected.some((entry) => Boolean(entry.selector)) && typeof performance < "u" && performance.now() < 2500)), textNote = (() => {
-    if (settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
+    if (settings.discardNotes && selected.length > 0 || settings.interactive || truncated || selected.length < entries.length || coveringElements.has(root))
       return;
     const skippedTags = new Set(["script", "style", "noscript", "template", "input", "textarea", "select", "svg"]), isInline = (element) => {
       const display = styleOf(element).display;
       return display.startsWith("inline") || display === "contents";
-    }, blocks = new Map, walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    }, blocks = new Map, scopes = [root, ...root.shadowRoot ? [root.shadowRoot] : []], parentOf = (node) => node.parentElement ?? (node.parentNode instanceof ShadowRoot ? node.parentNode.host : null), flatParentOf = (node) => node.assignedSlot ?? parentOf(node), excluded = (element) => {
+      if (skippedTags.has(element.localName) || coveringElements.has(element))
+        return !0;
+      const style = styleOf(element);
+      return element.hasAttribute("hidden") || element.getAttribute("aria-hidden") === "true" || style.display === "none" || style.visibility === "hidden" || style.opacity === "0";
+    }, slotShown = (slot, host) => {
+      for (let element = slot;element && element !== host && element !== root; element = flatParentOf(element))
+        if (excluded(element))
+          return !1;
+      return !0;
+    }, filter = {
       acceptNode(node) {
+        const host = node.parentElement?.shadowRoot ? node.parentElement : void 0, slot = node.assignedSlot;
+        if (host && (!slot || !slotShown(slot, host)))
+          return NodeFilter.FILTER_REJECT;
         if (node instanceof Element) {
-          if (skippedTags.has(node.localName) || coveringElements.has(node))
+          if (node instanceof HTMLSlotElement && node.assignedNodes().length > 0)
             return NodeFilter.FILTER_REJECT;
-          const style = styleOf(node);
-          if (node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true" || style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+          if (excluded(node))
             return NodeFilter.FILTER_REJECT;
+          if (node.shadowRoot)
+            scopes.push(node.shadowRoot);
           return NodeFilter.FILTER_SKIP;
         }
         return NodeFilter.FILTER_ACCEPT;
       }
-    });
-    for (let node = walker.nextNode();node; node = walker.nextNode()) {
-      const text = node.textContent ?? "";
-      if (!/[\p{L}\p{N}]/u.test(text))
-        continue;
-      let block = node.parentElement;
-      while (block && block !== root && isInline(block))
-        block = block.parentElement;
-      if (!block)
-        continue;
-      const parts = blocks.get(block) ?? [];
-      parts.push(text);
-      blocks.set(block, parts);
+    };
+    for (let index = 0;index < scopes.length; index++) {
+      const walker = document.createTreeWalker(scopes[index], NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, filter);
+      for (let node = walker.nextNode();node; node = walker.nextNode()) {
+        const text = node.textContent ?? "";
+        if (!/[\p{L}\p{N}]/u.test(text))
+          continue;
+        let block = flatParentOf(node);
+        while (block && block !== root && isInline(block))
+          block = flatParentOf(block);
+        if (!block)
+          continue;
+        const parts = blocks.get(block) ?? [];
+        parts.push(text);
+        blocks.set(block, parts);
+      }
     }
     let count = 0;
     for (const [block, parts] of blocks) {

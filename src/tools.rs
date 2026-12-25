@@ -42,6 +42,10 @@ pub fn registry() -> Vec<Arc<dyn Tool>> {
             "screenshot" => Arc::new(Adjusted { inner: tool, description: Some(SCREENSHOT), refused: &[], parameters: &[("path", SCREENSHOT_PATH)] }),
             "upload" => Arc::new(Adjusted { inner: tool, description: Some(UPLOAD), refused: &[], parameters: &[] }),
             "network" => Arc::new(Adjusted { inner: tool, description: Some(NETWORK), refused: &[], parameters: &[("bodies", NETWORK_BODIES)] }),
+            "click" => Arc::new(Adjusted { inner: tool, description: None, refused: &[], parameters: &[("hold", CLICK_HOLD), ("frame", INPUT_FRAME)] }),
+            "fill" | "type" | "press" | "select" | "hover" => {
+                Arc::new(Adjusted { inner: tool, description: None, refused: &[], parameters: &[("frame", INPUT_FRAME)] })
+            }
             _ => tool,
         });
     }
@@ -138,6 +142,10 @@ const UPLOAD: &str = "Set the files of a file input (input[type=file], or its la
 const NETWORK: &str = "Capture a tab's network traffic. One capture per tab. start begins capturing (filters optional); status returns counters only; stop ends it and returns every exchange (method, url, headers, status, bodies; 1000 requests max); cancel discards it. JSON, form and multipart bodies are returned as text (≤1 MB each, 25 MB per capture); other bodies (HTML, scripts, CSS, images, ...) are never fetched and only described {mimeType, size, omitted}, since they can't be checked for credentials. If the tab closes, the capture ends and the next stop still returns what it captured, with endedBecause. Credentials are always replaced with [redacted]: authorization and API-key headers, all cookie values, secret-named query/fragment/JSON/form fields, token-like path segments, and known values where they reappear in URLs, headers and JSON bodies (inside JSON bodies a value under 16 characters is matched only if it came from a password or one-time-code field, or from a secret-named URL query or fragment field and is at least 8 characters). A capture ends itself after maxDurationMs.";
 
 const NETWORK_BODIES: &str = "start: capture request and response bodies (default true).";
+
+const CLICK_HOLD: &str = "Keep the button pressed this many milliseconds before releasing it (a long press). One click only.";
+
+const INPUT_FRAME: &str = "Selector of the <iframe> the selector is in, as for eval (same as chaining `<frame> >> frame >> <selector>`). Not with ref.";
 
 const SCREENSHOT_PATH: &str = "Save here instead of returning the image: an absolute path. Missing folders are created, and an existing file is replaced.";
 
@@ -282,6 +290,7 @@ mod tests {
             "file roots",
             "emulate",
             "the user's",
+            "Labs",
         ];
         let mut specs: Vec<ToolSpec> = registry().iter().map(|tool| tool.spec()).collect();
         specs.push(close_spec());

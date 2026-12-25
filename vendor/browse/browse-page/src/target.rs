@@ -9,17 +9,20 @@ use serde_json::Value;
 
 /// Non-fatal target-absence outcomes used by `wait_for`: `Missing` means no element matches right now (keep polling
 /// for `visible`/`attached`, satisfied for `hidden`/`detached`); `DetachedFrame` means a captured ref's iframe is gone
-/// (satisfied for `hidden`/`detached`, fatal for `visible`/`attached`). Every other error propagates.
+/// (satisfied for `hidden`/`detached`, fatal for `visible`/`attached`); `Stale` is a snapshot ref whose element
+/// changed or went away (like `Missing` for `wait_for`; page tools can answer it with a fresh snapshot). Every other
+/// error propagates.
 #[derive(Debug)]
 pub(crate) enum TargetGone {
     Missing(String),
     DetachedFrame(String),
+    Stale(String),
 }
 
 impl std::fmt::Display for TargetGone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TargetGone::Missing(message) | TargetGone::DetachedFrame(message) => f.write_str(message),
+            TargetGone::Missing(message) | TargetGone::DetachedFrame(message) | TargetGone::Stale(message) => f.write_str(message),
         }
     }
 }
@@ -28,6 +31,38 @@ impl std::error::Error for TargetGone {}
 
 fn missing(message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(TargetGone::Missing(message.into()))
+}
+
+fn stale(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TargetGone::Stale(message.into()))
+}
+
+/// Whether an error is a snapshot ref that no longer matches the element it was taken from.
+pub(crate) fn is_stale_ref(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<TargetGone>(), Some(TargetGone::Stale(_)))
+}
+
+/// An element an action couldn't use: several match, it's covered, hidden or disabled past the timeout, or a ref
+/// is unknown after a page change. Shows its message as is; it only marks the error as one about the target.
+#[derive(Debug)]
+pub(crate) struct TargetMiss(String);
+
+impl std::fmt::Display for TargetMiss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TargetMiss {}
+
+pub(crate) fn miss(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(TargetMiss(message.into()))
+}
+
+/// Whether an error is about the target of a call (no match, several matches, covered, hidden, stale), which the
+/// page's outline helps with.
+pub(crate) fn is_target_miss(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<TargetGone>().is_some() || error.downcast_ref::<TargetMiss>().is_some()
 }
 
 fn detached_frame(message: impl Into<String>) -> anyhow::Error {
@@ -172,10 +207,10 @@ fn selector_error(selector: &str, status: &str) -> Option<anyhow::Error> {
     let rest = status.strip_prefix("multiple:")?;
     let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
     let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-    Some(anyhow!(
+    Some(miss(format!(
         "Selector {selector:?} matches {count} elements; it must match one. Make it more specific (a role and name, an id, or `>> nth=0` for the first):\n{}",
         shown.join("\n")
-    ))
+    )))
 }
 
 /// Resolves a ref or selector, waiting for it to appear.
@@ -202,12 +237,12 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
             if let Some(tab) = refs.tab {
                 bail!("Snapshot ref {id} belongs to tab {tab}; call snapshot on this tab, or pass tab: {tab}");
             }
-            bail!("Unknown snapshot ref: {id}; call snapshot to get current refs");
+            return Err(miss(format!("Unknown snapshot ref: {id}; call snapshot to get current refs")));
         }
         if refs.document != page.frame(&page.main_frame()).map(|f| f.generation) {
-            bail!("Snapshot refs are stale after a page change; call snapshot again");
+            return Err(miss("Snapshot refs are stale after a page change; call snapshot again"));
         }
-        refs.selectors.get(&normalized).cloned().ok_or_else(|| anyhow!("Unknown snapshot ref: {id}; call snapshot to get current refs"))?
+        refs.selectors.get(&normalized).cloned().ok_or_else(|| miss(format!("Unknown snapshot ref: {id}; call snapshot to get current refs")))?
     };
     let frame = match &target.frame {
         Some((frame, generation)) => {
@@ -236,12 +271,12 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                 let rest = &status["multiple:".len()..];
                 let (count, previews) = rest.split_once(':').unwrap_or((rest, ""));
                 let shown: Vec<String> = previews.lines().map(|line| format!("  {line}")).collect();
-                bail!(
+                return Err(miss(format!(
                     "Ref {id} ({} {:?}) now matches {count} elements, so browse can't tell which one it was; call snapshot again for fresh refs, or use a more specific selector:\n{}",
                     target.role,
                     target.name.clone().unwrap_or_default(),
                     shown.join("\n")
-                );
+                )));
             }
             ElementOr::Status(status) if status == "hidden" => {
                 hidden = true;
@@ -254,7 +289,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
                     let message = page
                         .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
                         .await?;
-                    return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
+                    return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
                 }
             }
         }
@@ -265,7 +300,7 @@ async fn resolve_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, options
             let message = page
                 .call_value(&frame, "refStale", vec![v(&normalized), v(&target.role), v(&target.name), v(&target.selector)], injected)
                 .await?;
-            return Err(missing(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
+            return Err(stale(message.as_str().unwrap_or("the ref is stale; call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -295,7 +330,7 @@ async fn resolve_aria_ref(page: &Arc<TabPage>, tab_state: &PageTab, id: &str, se
             ElementOr::Status(_) => {}
         }
         if Instant::now() >= deadline {
-            return Err(missing(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
+            return Err(stale(format!("Aria ref {id} no longer matches an element (the page re-rendered it); call snapshot again")));
         }
         tokio::time::sleep(POLL).await;
     }
@@ -365,11 +400,45 @@ async fn wait_query(page: &Arc<TabPage>, frame: &str, part: &str, full: &str, de
             }
         }
         if Instant::now() >= deadline {
-            let hint = near_misses(page, frame, part, tab_state).await;
+            let mut hint = near_misses(page, frame, part, tab_state).await;
+            if wants_iframe_hint(*frame == page.main_frame(), full, timeout) {
+                hint += &tokio::time::timeout(Duration::from_secs(2), inside_iframes(page, frame, part)).await.unwrap_or_default();
+            }
             return Err(missing(format!("No element matches selector {full:?} (waited {} ms){hint}", timeout.as_millis())));
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Whether a no-match failure is worth probing the page's iframes for: a selector without frame parts that missed in
+/// the page, reported after a real wait. A zero-timeout lookup is a poll (wait_for's state checks), not a failure to
+/// report, and must stay cheap.
+fn wants_iframe_hint(in_main_frame: bool, full: &str, timeout: Duration) -> bool {
+    in_main_frame && !timeout.is_zero() && frame_parts(full).len() == 1
+}
+
+/// For a selector that matched nothing in the page: the iframes (directly in it, a few at most) where it does match,
+/// as a suffix for the no-match error saying how to reach into them. Empty when it matches in none. The caller bounds it.
+async fn inside_iframes(page: &Arc<TabPage>, main: &str, part: &str) -> String {
+    let mut found: Vec<String> = Vec::new();
+    for child in page.frames().into_iter().filter(|f| f.parent.as_deref() == Some(main)).take(8) {
+        let query = page.call_element_result(&child.id, "query", vec![v(part), v(false)], true);
+        let Ok(Ok(ElementOr::Element(_))) = tokio::time::timeout(Duration::from_secs(1), query).await else { continue };
+        let described = async {
+            let owner = page.frame_owner(&child.id).await?;
+            page.call_element(&owner, "frameSelector", vec![], true).await
+        };
+        if let Ok(Ok(Value::String(selector))) = tokio::time::timeout(Duration::from_secs(1), described).await {
+            found.push(selector);
+        }
+        if found.len() == 2 {
+            break;
+        }
+    }
+    let Some(first) = found.first() else { return String::new() };
+    // Each is checked to match only its iframe, and a bare `frame` is never one (it would read as entering a frame).
+    let places = found.join(" and ");
+    format!(".\nIt matches inside {places}, which a selector doesn't enter by itself: chain it as `{first} >> frame >> {part}`, use a ref from snapshot, or snapshot with within: `{first}`")
 }
 
 #[derive(Deserialize)]
@@ -427,6 +496,59 @@ fn format_near_misses(found: &NearMisses, place: &str, current_ref: impl Fn(&str
     }
 }
 
+/// Whether an input call was cut off in a way that's worth one more try: the page re-rendered under it, or another
+/// extension's UI (an autofill menu) took the debugger and browse is back.
+pub(crate) fn is_input_interrupt(error: &anyhow::Error) -> bool {
+    crate::page::is_stale(error)
+        || error.to_string().contains("navigated or re-rendered")
+        || error.to_string().contains(crate::snapshot::INTERRUPTED_COMMAND)
+}
+
+/// Whether `error` says the element's iframe went missing, as a cross-origin iframe does for a moment when browse
+/// attaches to the page again.
+fn lost_frame(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    matches!(error.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_)))
+        || message.contains("frame is gone")
+        || message.contains("iframe's document is not available")
+}
+
+/// How long a retry waits for a snapshot ref's iframe to come back after browse attached to the page again.
+const FRAME_BACK: Duration = Duration::from_secs(3);
+
+/// Whether an input call that failed (and typed nothing) should go once more. Another extension's popup taking the
+/// debugger can make browse attach again (`attachment` is the page's attachment when the call started), which drops
+/// cross-origin iframes until Chrome announces them again: wait for a snapshot ref's iframe to be back first.
+pub(crate) async fn retry_after_interrupt(page: &Arc<TabPage>, tab_state: &PageTab, spec: &Spec, error: &anyhow::Error, attachment: u64) -> bool {
+    let reattached = page.attachment() != attachment;
+    if !is_input_interrupt(error) && !(reattached && lost_frame(error)) {
+        return false;
+    }
+    if reattached && let Spec::Ref(id) = spec {
+        let normalized = id.strip_prefix('@').unwrap_or(id);
+        let frame = tab_state.refs.lock().unwrap().selectors.get(normalized).and_then(|target| target.frame.clone());
+        if let Some((frame, generation)) = frame {
+            let deadline = Instant::now() + FRAME_BACK;
+            while page.frame(&frame).map(|f| f.generation) != Some(generation) && Instant::now() < deadline {
+                let _ = page.refresh_frames().await;
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    }
+    true
+}
+
+/// The error for an input call that still failed, having typed nothing, after another extension's popup made browse
+/// attach to the page again: says so and what to do, instead of an error about browse's own internals.
+pub(crate) fn interrupt_error(page: &TabPage, label: &str, error: anyhow::Error, attachment: u64) -> anyhow::Error {
+    if page.attachment() == attachment || !(is_input_interrupt(&error) || lost_frame(&error)) {
+        return error;
+    }
+    anyhow!(
+        "Another extension's popup (an autofill menu, for example) took over the page while browse was filling {label}, and browse couldn't get back to the field, so nothing was typed. Call snapshot again for fresh refs, then retry. ({error})"
+    )
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_string() } else { format!("{}...", text.chars().take(max).collect::<String>()) }
 }
@@ -462,6 +584,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_miss_in_the_page_probes_iframes() {
+        let wait = Duration::from_millis(10_000);
+        assert!(wants_iframe_hint(true, ".cm-content", wait));
+        assert!(!wants_iframe_hint(true, ".cm-content", Duration::ZERO), "a zero-timeout poll (wait_for state) stays cheap");
+        assert!(!wants_iframe_hint(false, ".cm-content", wait), "a miss inside an iframe");
+        assert!(!wants_iframe_hint(true, "iframe >> frame >> .cm-content", wait), "already enters a frame");
+        // The suggested chain for a <frame> is css=frame, never a bare frame that reads as entering one.
+        assert_eq!(frame_parts("css=frame >> nth=1 >> frame >> #b"), vec!["css=frame >> nth=1", "#b"]);
+    }
+
+    #[test]
     fn target_gone_distinguishes_missing_detached_and_fatal() {
         let err = selector_error("button", "multiple:2:a\nb").unwrap();
         assert!(err.downcast_ref::<TargetGone>().is_none());
@@ -469,5 +602,11 @@ mod tests {
         assert!(matches!(miss.downcast_ref::<TargetGone>(), Some(TargetGone::Missing(_))));
         let gone = detached_frame("iframe is gone");
         assert!(matches!(gone.downcast_ref::<TargetGone>(), Some(TargetGone::DetachedFrame(_))));
+        assert!(is_stale_ref(&stale("ref e1 is stale")));
+        assert!(!is_stale_ref(&miss) && !is_stale_ref(&gone) && !is_stale_ref(&err));
+        // Several matches is about the target too, unlike an error from elsewhere.
+        assert!(is_target_miss(&miss) && is_target_miss(&gone) && is_target_miss(&err) && is_target_miss(&super::miss("covered")));
+        assert!(!is_target_miss(&anyhow!("the browser went away")));
+        assert_eq!(super::miss("Selector \"a\" matches 2 elements").to_string(), "Selector \"a\" matches 2 elements");
     }
 }

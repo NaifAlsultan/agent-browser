@@ -20,6 +20,12 @@ fn target_props(mut props: Map<String, Value>) -> Map<String, Value> {
     props
 }
 
+/// Labs (`inputFrame`): an input tool's `frame`, the <iframe> its selector is in.
+fn with_frame(mut props: Map<String, Value>) -> Map<String, Value> {
+    props.insert("frame".into(), json!({ "type": "string", "description": "Labs: selector of the <iframe> the selector is in, as for eval (same as chaining `<frame> >> frame >> <selector>`). Not with ref." }));
+    props
+}
+
 /// A tool's input schema; every page tool but navigate needs `tab`.
 fn object(props: Map<String, Value>, required: &[&str]) -> Value {
     let mut required: Vec<&str> = required.to_vec();
@@ -49,7 +55,7 @@ pub(crate) fn navigate_schema() -> Value {
     json!({ "type": "object", "properties": p, "required": [], "additionalProperties": false })
 }
 
-pub(crate) const SNAPSHOT: &str = "A compact outline of the page for deciding what to do next: headings, landmarks, lists, tables, dialogs and every interactive element with a ref, e.g. `- button \"Save\" [ref=e12]`. Refs stay the same across snapshots while the element does, and are valid until the page navigates; pass them to click/fill/etc. Iframe content is nested under its iframe line and its refs work too. Auto-scopes to the open modal dialog, or to <main> (plus header controls) when there is one; a note then says how many landmarks and controls outside <main> are not shown, and within \"body\" includes them. Use find to grep (with context lines), diff/delta to see only what changed since the last snapshot, interactive to list only controls, within to scope to a ref or selector. mode \"aria\" returns Playwright's full ARIA tree instead (refs like a5).";
+pub(crate) const SNAPSHOT: &str = "A compact outline of the page for deciding what to do next: headings, landmarks, lists, tables, dialogs and every interactive element with a ref, e.g. `- button \"Save\" [ref=e12]`. Refs stay the same across snapshots while the element does, and are valid until the page navigates; pass them to click/fill/etc. A ref to one of several same-named controls (a Delete button per row) goes stale when the list reuses its row for another item, so take a new snapshot after an action that changes a list. Iframe content is nested under its iframe line and its refs work too. Auto-scopes to the open modal dialog, or to <main> (plus header controls) when there is one; a note then says how many landmarks and controls outside <main> are not shown, and within \"body\" includes them. Use find to grep (with context lines), diff/delta to see only what changed since the last snapshot, interactive to list only controls, within to scope to a ref or selector. mode \"aria\" returns Playwright's full ARIA tree instead (refs like a5).";
 
 pub(crate) fn snapshot_schema() -> Value {
     object(
@@ -81,13 +87,14 @@ pub(crate) fn click_schema() -> Value {
         "button": { "type": "string", "enum": ["left", "right", "middle"] },
         "clickCount": { "type": "integer", "description": "2 for a double click." },
         "modifiers": { "type": "array", "items": { "type": "string", "enum": ["Shift", "Control", "Alt", "Meta", "ControlOrMeta"] }, "description": "Keys held during the click." },
+        "hold": { "type": "integer", "minimum": 1, "maximum": 30000, "description": "Labs: keep the button pressed this many milliseconds before releasing it (a long press). One click only." },
         "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "description": "Click point relative to the element's top-left corner instead of its center." },
         "force": { "type": "boolean", "description": "Skip the visible/enabled/covered checks." },
         "timeout": { "type": "integer", "description": "Milliseconds to wait for the element (default 10000)." },
     })));
     p.insert("ref".into(), json!({ "type": "string", "description": REF_DOC }));
     p.insert("selector".into(), json!({ "type": "string", "description": SELECTOR_DOC }));
-    object(p, &[])
+    object(with_frame(p), &[])
 }
 
 pub(crate) const FILL: &str = "Fill form fields with trusted input, replacing what is there: text inputs, textareas and contenteditable get the value typed in; selects pick the option by value or label; checkboxes/radios/switches take checked. A text field under something else fails fast, naming what is on top (dismiss it, or pass force). Fill one field with ref/selector + value|checked, or many with fields: [...]. submit presses Enter after the last field. Returns JSON: filled (per field) and what changed.";
@@ -113,32 +120,34 @@ pub(crate) fn fill_schema() -> Value {
     })));
     p.insert("ref".into(), json!({ "type": "string", "description": REF_DOC }));
     p.insert("selector".into(), json!({ "type": "string", "description": SELECTOR_DOC }));
-    object(p, &[])
+    object(with_frame(p), &[])
 }
 
 pub(crate) const TYPE: &str = "Type text key by key into the focused element, or into ref/selector after focusing it (with human input on, it clicks into a text field first). Unlike fill it does not clear the field, and fires real key events; use it for search boxes with suggestions, editors and key handlers. submit presses Enter afterwards.";
 
 pub(crate) fn type_schema() -> Value {
     object(
-        target_props(props(json!({
+        with_frame(target_props(props(json!({
             "text": { "type": "string" },
             "delay": { "type": "number", "description": "Extra milliseconds between keys." },
             "submit": { "type": "boolean" },
             "timeout": { "type": "integer" },
-        }))),
+        })))),
         &["text"],
     )
 }
 
 pub(crate) const PRESS: &str = "Press a key or shortcut on the focused element (or ref/selector after focusing it): \"Enter\", \"Escape\", \"Tab\", \"ArrowDown\", \"PageDown\", \"Control+A\", \"ControlOrMeta+K\", \"Shift+Tab\". key can be a list pressed in order; count repeats it.";
+/// press's `dismissed` when its lone Escape evicted another extension's popup instead of reaching the page.
+pub(crate) const PRESS_DISMISSED: &str = "another extension's popup; the page didn't receive this Escape";
 
 pub(crate) fn press_schema() -> Value {
     object(
-        target_props(props(json!({
+        with_frame(target_props(props(json!({
             "key": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
             "count": { "type": "integer", "description": "Repeat the key(s), e.g. 3 x ArrowDown." },
             "timeout": { "type": "integer" },
-        }))),
+        })))),
         &["key"],
     )
 }
@@ -147,11 +156,11 @@ pub(crate) const SELECT: &str = "Select option(s) of a <select> by value or labe
 
 pub(crate) fn select_schema() -> Value {
     object(
-        target_props(props(json!({
+        with_frame(target_props(props(json!({
             "values": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": ["string", "integer"] } }] },
             "by": { "type": "string", "enum": ["valueOrLabel", "value", "label", "index"] },
             "timeout": { "type": "integer" },
-        }))),
+        })))),
         &["values"],
     )
 }
@@ -160,13 +169,13 @@ pub(crate) const HOVER: &str = "Move the pointer over an element (or x/y) to ope
 
 pub(crate) fn hover_schema() -> Value {
     object(
-        target_props(props(json!({
+        with_frame(target_props(props(json!({
             "x": { "type": "number" },
             "y": { "type": "number" },
             "position": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
             "force": { "type": "boolean" },
             "timeout": { "type": "integer" },
-        }))),
+        })))),
         &[],
     )
 }
@@ -237,7 +246,7 @@ pub(crate) fn output_schema(name: &str) -> Option<Value> {
         "click" => browse_core::output_schema(with(json!({ "clicked": string() })), &[]),
         "fill" => browse_core::output_schema(with(json!({ "filled": { "type": "array", "items": { "type": "object" } }, "submitted": { "type": "boolean" } })), &[]),
         "type" => browse_core::output_schema(with(json!({ "target": string(), "typed": { "type": "integer" } })), &[]),
-        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string() })), &[]),
+        "press" => browse_core::output_schema(with(json!({ "pressed": { "type": "array", "items": string() }, "target": string(), "dismissed": string() })), &[]),
         "select" => browse_core::output_schema(with(json!({ "target": string(), "selected": { "type": "array" } })), &["selected"]),
         "hover" => browse_core::output_schema(with(json!({ "hovered": string() })), &[]),
         "drag" => browse_core::output_schema(with(json!({ "from": {}, "to": {}, "html5": { "type": "boolean" } })), &[]),

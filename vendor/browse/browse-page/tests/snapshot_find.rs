@@ -178,3 +178,72 @@ async fn a_find_snapshot_keeps_replacement_ambiguity_for_removed_refs() {
     let title = h.ok("eval", json!({ "expression": "document.title" })).await;
     assert!(!title.contains("wrong"), "clicked a lookalike after find: title={title}");
 }
+
+/// A list drawn by index (no keys) keeps its row elements and writes the next item into them after a delete. A ref to
+/// one of its lookalike "Delete" buttons then sits in another item's row: it goes stale instead of deleting that item.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_reused_for_another_item_makes_its_ref_stale() {
+    let h = harness!(false);
+    let url = h.server.page(
+        "/rows",
+        r#"<!doctype html><title>Rows</title><main></main>
+<script>
+  let rows = ['A', 'B', 'C']
+  const main = document.querySelector('main')
+  const draw = () => {
+    while (main.children.length > rows.length) main.lastChild.remove()
+    rows.forEach((row, index) => {
+      if (!main.children[index]) {
+        const item = document.createElement('div')
+        item.innerHTML = '<span></span> <button>Delete</button>'
+        item.querySelector('button').onclick = () => {
+          rows = rows.filter((_, other) => other !== index)
+          draw()
+        }
+        main.append(item)
+      }
+      main.children[index].querySelector('span').textContent = row
+    })
+    document.title = 'Rows ' + rows.join(' ')
+  }
+  draw()
+</script>"#,
+    );
+    h.ok("navigate", json!({ "url": url })).await;
+    let snapshot = h.ok("snapshot", json!({})).await;
+    let deletes: Vec<String> = snapshot
+        .lines()
+        .filter(|line| line.contains(r#"button "Delete""#))
+        .map(|line| line[line.find("ref=").expect("ref") + 4..].split([']', ' ']).next().unwrap().to_string())
+        .collect();
+    assert_eq!(deletes.len(), 3, "{snapshot}");
+    h.json("click", json!({ "ref": deletes[0] })).await;
+    assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"");
+    let err = h.err("click", json!({ "ref": deletes[1] })).await;
+    assert!(err.contains("stale") && err.contains("reused its row"), "{err}");
+    assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows B C\"", "C was deleted through B's ref");
+}
+
+const REMOVED_ROWS: &str = r#"<!doctype html><title>Rows</title><main>
+<div>A <button onclick="this.parentElement.remove()">Delete</button></div>
+<div>B <button onclick="document.title = 'deleted B'">Delete</button></div>
+</main>"#;
+
+/// A ref to one of a list's lookalike "Delete" buttons goes stale when the page removes its row, instead of clicking
+/// the one lookalike left, which is another item's. That holds for a full snapshot and for a snapshot that showed only
+/// the ref's row (within), where the other row's button was never a ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_row_does_not_hand_its_ref_to_the_last_lookalike() {
+    let h = harness!(false);
+    let url = h.server.page("/removed-rows", REMOVED_ROWS);
+    for args in [json!({}), json!({ "within": "main > div:first-child" })] {
+        h.ok("navigate", json!({ "url": url })).await;
+        let snapshot = h.ok("snapshot", args.clone()).await;
+        let first = ref_of(&snapshot, r#"button "Delete""#);
+        h.json("click", json!({ "ref": first })).await;
+        assert_eq!(h.ok("eval", json!({ "expression": "document.querySelectorAll('button').length" })).await, "1", "{args}: {snapshot}");
+        let err = h.err("click", json!({ "ref": first })).await;
+        assert!(err.contains("stale") && err.contains("is gone"), "{args}: {err}");
+        assert_eq!(h.ok("eval", json!({ "expression": "document.title" })).await, "\"Rows\"", "{args}: B was deleted through A's ref");
+    }
+}

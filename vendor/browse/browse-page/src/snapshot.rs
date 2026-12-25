@@ -97,6 +97,19 @@ pub struct Options {
     pub timeout_ms: u64,
     pub frames: bool,
     pub aria: bool,
+    /// A read for a tool result's `page` (Labs `pageInResults`), not a snapshot call. See [PageRead].
+    pub page: PageRead,
+}
+
+/// How a `page` read differs from a snapshot: it never replaces the diff/delta baseline or forgets refs (its own
+/// refs merge into the registry), shows no field values, and with `Changes` returns only the lines that changed
+/// since the last outline the agent saw (empty when nothing did).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PageRead {
+    #[default]
+    Off,
+    Changes,
+    Full,
 }
 
 impl Options {
@@ -115,6 +128,7 @@ impl Options {
             timeout_ms: args.get("timeout").and_then(Value::as_u64).unwrap_or(DEFAULT_TIMEOUT_MS).max(100),
             frames: args.get("frames").and_then(Value::as_bool).unwrap_or(true),
             aria: args.get("mode").and_then(Value::as_str) == Some("aria"),
+            page: PageRead::Off,
         }
     }
 }
@@ -133,6 +147,9 @@ struct Settings {
     report_root_fallback: bool,
     /// Every candidate in page order instead of the first maxItems, for find to match over.
     find_all: bool,
+    /// A child frame's notes are printed only when it has no lines, so a capture with lines skips the text note's walk
+    /// and geometry reads.
+    discard_notes: bool,
 }
 
 impl Settings {
@@ -154,6 +171,9 @@ impl Settings {
         if self.find_all {
             value["findAll"] = json!(true);
         }
+        if self.discard_notes {
+            value["discardNotes"] = json!(true);
+        }
         value
     }
 
@@ -171,6 +191,7 @@ impl Settings {
             root_name: None,
             report_root_fallback: false,
             find_all: self.find_all,
+            discard_notes: true,
         }
     }
 }
@@ -188,29 +209,40 @@ struct RenderedCapture {
 fn render_capture(capture: &Capture) -> RenderedCapture {
     let by_key: HashMap<&str, usize> = capture.entries.iter().enumerate().filter_map(|(i, e)| e.key.as_deref().map(|k| (k, i))).collect();
     let mut cache: HashMap<usize, i64> = HashMap::new();
-    fn resolved(index: usize, capture: &Capture, by_key: &HashMap<&str, usize>, cache: &mut HashMap<usize, i64>, guard: usize) -> i64 {
+    // `floor` is (root index, the least depth below it): an entry with no listed parent sits under the root, and the
+    // floor is applied before caching so its descendants indent from the raised depth, not beside it.
+    fn resolved(index: usize, capture: &Capture, by_key: &HashMap<&str, usize>, cache: &mut HashMap<usize, i64>, floor: Option<(usize, i64)>, guard: usize) -> i64 {
         if let Some(depth) = cache.get(&index) {
             return *depth;
         }
         let entry = &capture.entries[index];
         let parent = entry.parent_keys.as_ref().and_then(|keys| keys.iter().find_map(|k| by_key.get(k.as_str()).copied()));
         let depth = match parent {
-            Some(parent) if guard < 64 && parent != index => resolved(parent, capture, by_key, cache, guard + 1) + 1,
-            _ => entry.base_depth.unwrap_or(entry.depth),
+            Some(parent) if guard < 64 && parent != index => resolved(parent, capture, by_key, cache, floor, guard + 1) + 1,
+            _ => {
+                let base = entry.base_depth.unwrap_or(entry.depth);
+                match floor {
+                    Some((root, least)) if root != index => base.max(least),
+                    _ => base,
+                }
+            }
         };
         cache.insert(index, depth);
         depth
     }
+    // The root is rendered as an entry of its own (a modal dialog, a within table); everything else sits at least one
+    // level below it, while keeping the heading depth it already has.
     let root = capture.entries.iter().position(|e| e.root);
-    let root_depth = root.map(|r| resolved(r, capture, &by_key, &mut cache, 0));
-    let depth_of = |index: usize, cache: &mut HashMap<usize, i64>| -> i64 {
-        let depth = resolved(index, capture, &by_key, cache, 0);
-        match (root, root_depth) {
-            (Some(r), Some(rd)) if r != index => depth.max(rd + 1),
-            _ => depth,
-        }
-    };
-    let depths: Vec<i64> = (0..capture.entries.len()).map(|i| depth_of(i, &mut cache)).collect();
+    let floor = root.map(|r| (r, resolved(r, capture, &by_key, &mut cache, None, 0) + 1));
+    let depths: Vec<i64> = (0..capture.entries.len())
+        .map(|i| {
+            let depth = resolved(i, capture, &by_key, &mut cache, floor, 0);
+            match floor {
+                Some((r, least)) if r != i => depth.max(least),
+                _ => depth,
+            }
+        })
+        .collect();
     let offset = depths.iter().copied().min().unwrap_or(0);
     let depths: Vec<i64> = depths.iter().map(|d| (d - offset).max(0)).collect();
     let entries = capture
@@ -294,7 +326,7 @@ pub fn diff_entries(previous: &[RenderedEntry], current: &[RenderedEntry]) -> Ve
 /// The changed lines of a diff, and how many entries were added, removed and unchanged. A changed table row is
 /// preceded by its table's header row, unmarked, when the header itself didn't change, so its values keep their
 /// column names.
-fn diff_lines(previous: &[RenderedEntry], current: &[RenderedEntry]) -> (Vec<String>, usize, usize, usize) {
+pub(crate) fn diff_lines(previous: &[RenderedEntry], current: &[RenderedEntry]) -> (Vec<String>, usize, usize, usize) {
     let ops = diff_entries(previous, current);
     let prefixes = |entries: &[RenderedEntry]| entries.iter().map(|e| e.prefix.clone()).collect::<Vec<_>>();
     let (prev, curr) = (prefixes(previous), prefixes(current));
@@ -799,6 +831,8 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         root_name,
         report_root_fallback: scope.report_fallback,
         find_all: find.is_some(),
+        // The document asked for, a `within` frame included, keeps its notes.
+        discard_notes: false,
     };
     let signature = json!({
         "compact": settings.compact,
@@ -854,6 +888,7 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
     let is_pdf = capture.entries.len() <= 2
         && scope.frame == main_frame
         && matches!(tokio::time::timeout(Duration::from_secs(1), page.call_value(&main_frame, "frameInfo", vec![], false)).await, Ok(Ok(info)) if info["contentType"] == "application/pdf");
+    let page_read = options.page != PageRead::Off;
     // The registry lock never lives across an await.
     let (rendered, lines, found, compatible_previous, use_diff, remember, merge) = {
         let mut refs_guard = tab_state.refs.lock().unwrap();
@@ -905,6 +940,12 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
                     emit(nested, indent + child.depths[index] as usize + 1, entries, frame_objects, remaining, omitted, refs, max_items);
                 }
             }
+            // A frame with no lines of its own would read as empty; its text note says it isn't (#708).
+            if node.capture.entries.is_empty() {
+                for note in &node.capture.notes {
+                    entries.push(RenderedEntry { prefix: format!("{indentation}- ... {note}"), ..Default::default() });
+                }
+            }
             if node.capture.truncated && *remaining > 0 {
                 entries.push(RenderedEntry { prefix: format!("{indentation}- ... frame content truncated after {max_items} items"), ..Default::default() });
             }
@@ -938,6 +979,11 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
             entries.push(RenderedEntry { prefix: frame_skip_note(omitted, "maxItems reached"), ..Default::default() });
         }
 
+        if page_read {
+            for entry in &mut entries {
+                entry.details = entry.details.take().map(|d| crate::outline::without_values(&d)).filter(|d| !d.is_empty());
+            }
+        }
         // Refs carry over from the latest snapshot of this tab even if its options differed; diffing uses the
         // separate baseline, which find snapshots do not replace.
         let latest_previous = refs.latest.as_ref().filter(|p| p.tab == page.tab() && p.document == document).cloned();
@@ -996,9 +1042,10 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         };
         let root_owner = if scope.frame == main_frame { None } else { Some((scope.frame.clone(), scope.owner_generation)) };
         let mut remember: HashMap<String, Vec<Value>> = HashMap::new();
-        // A find snapshot shows part of the page: refs from an earlier snapshot of the same document stay usable, and
-        // stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
-        let merge = find.is_some() && refs.tab == Some(page.tab()) && refs.document == Some(document);
+        // A find or within snapshot shows part of the page: refs from an earlier snapshot of the same document stay
+        // usable, and stay bound to the elements they meant (the page merges this snapshot's refs into those it remembers).
+        let partial = find.is_some() || scope.signature["kind"] != "page" || page_read;
+        let merge = partial && refs.tab == Some(page.tab()) && refs.document == Some(document);
         if !merge {
             refs.selectors.clear();
         }
@@ -1017,14 +1064,28 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         }
         refs.tab = Some(page.tab());
         refs.document = Some(document);
-        refs.aria = None;
         let use_diff = options.diff || (options.delta && compatible_previous.is_some());
-        // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline.
+        // Every snapshot feeds ref reuse; only non-find snapshots become the diff/delta baseline. A page read
+        // becomes the last outline shown instead, leaving the baseline (and aria refs) as they were.
         let latest = Baseline { tab: page.tab(), document, signature, entries: rendered.clone() };
         refs.latest = Some(latest.clone());
-        if !settings.expand_navigation {
-            refs.baseline = Some(latest);
-        }
+        let compatible_previous = if page_read {
+            let shown = refs
+                .page_last
+                .as_ref()
+                .or(refs.baseline.as_ref())
+                .filter(|p| p.tab == page.tab() && p.document == document && crate::outline::same_view(&p.signature, &latest.signature))
+                .cloned();
+            refs.page_last = Some(latest);
+            shown.filter(|_| options.page == PageRead::Changes)
+        } else {
+            refs.aria = None;
+            if !settings.expand_navigation {
+                refs.baseline = Some(latest);
+                refs.page_last = None;
+            }
+            compatible_previous
+        };
         (rendered, lines, found, compatible_previous, use_diff, remember, merge)
     };
     for (frame, list) in remember {
@@ -1032,6 +1093,9 @@ pub async fn snapshot(page: &Arc<TabPage>, tab_state: &PageTab, options: &Option
         let _ = tokio::time::timeout(Duration::from_secs(2), page.call_value(&frame, "rememberRefs", vec![v(list), v(merge)], injected)).await;
     }
 
+    if page_read {
+        return Ok(crate::outline::render(&capture.notes, &lines, compatible_previous.map(|p| p.entries), &rendered));
+    }
     if !use_diff {
         let mut notes = capture.notes.clone();
         if is_pdf {
@@ -1315,6 +1379,36 @@ mod tests {
         assert_eq!(format_line(&rendered.entries[1], Some("e3")), "  - link \"One \\\"1\\\"\" [ref=e3]");
     }
 
+    /// A `within` root's children have no listed parent; their own children still indent one level below them.
+    #[test]
+    fn children_of_a_within_root_keep_their_nesting() {
+        let table: Capture = serde_json::from_value(json!({
+            "entries": [
+                { "depth": 0, "baseDepth": 0, "key": "s1", "root": true, "role": "table", "name": "table", "unnamed": true, "priority": 2 },
+                { "depth": 0, "baseDepth": 0, "role": "row", "name": "Team | Wins", "priority": 1 },
+                { "depth": 0, "baseDepth": 0, "key": "s2", "role": "group", "name": "Scores", "priority": 2 },
+                { "depth": 1, "baseDepth": 0, "parentKeys": ["s2"], "role": "row", "name": "Islanders | 25", "priority": 1 }
+            ],
+            "truncated": false
+        }))
+        .unwrap();
+        let prefixes: Vec<String> = render_capture(&table).entries.into_iter().map(|e| e.prefix).collect();
+        assert_eq!(prefixes, vec!["- table", "  - row \"Team | Wins\"", "  - group \"Scores\"", "    - row \"Islanders | 25\""]);
+
+        let dialog: Capture = serde_json::from_value(json!({
+            "entries": [
+                { "depth": 0, "baseDepth": 0, "key": "s1", "root": true, "role": "dialog", "name": "Pick", "priority": 2 },
+                { "depth": 0, "baseDepth": 0, "key": "s2", "role": "list", "name": "Options", "priority": 2 },
+                { "depth": 1, "baseDepth": 0, "parentKeys": ["s2"], "key": "s3", "role": "listitem", "name": "One", "priority": 1 },
+                { "depth": 2, "baseDepth": 0, "parentKeys": ["s3", "s2"], "role": "button", "name": "Choose", "selector": "#c", "priority": 1 }
+            ],
+            "truncated": false
+        }))
+        .unwrap();
+        let prefixes: Vec<String> = render_capture(&dialog).entries.into_iter().map(|e| e.prefix).collect();
+        assert_eq!(prefixes, vec!["- dialog \"Pick\"", "  - list \"Options\"", "    - listitem \"One\"", "      - button \"Choose\""]);
+    }
+
     #[test]
     fn diff_marks_additions_and_removals() {
         let previous = vec![entry("- a"), entry("- b"), entry("- c")];
@@ -1408,11 +1502,13 @@ mod tests {
             root_name: None,
             report_root_fallback: false,
             find_all: true,
+            discard_notes: false,
         };
         let json = settings.to_json();
         assert_eq!((json["findAll"].as_bool(), json.get("findPattern")), (Some(true), None));
         let child = settings.child(1).to_json();
         assert_eq!((child["findAll"].as_bool(), child["maxCandidates"].as_i64()), (Some(true), Some(MAX_FIND_CANDIDATES_CHILD)));
+        assert_eq!((json.get("discardNotes"), child["discardNotes"].as_bool()), (None, Some(true)));
         let plain = Settings { find_all: false, ..settings };
         assert!(plain.to_json().get("findAll").is_none());
     }
@@ -1564,7 +1660,7 @@ mod tests {
 
     async fn run_test_capture_in(page: &Arc<TabPage>, frame: &str, follows_main: bool, deadline: Instant, settle: bool) -> Result<Capture> {
         let scope = Scope { frame: frame.into(), follows_main, settings_root: None, report_fallback: false, signature: Value::Null, owner_generation: 0, ref_root: None };
-        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false };
+        let settings = Settings { compact: true, expand_navigation: false, depth: 10, interactive: false, max_candidates: 1000, max_items: 200, root_selector: None, root_role: None, root_name: None, report_root_fallback: false, find_all: false, discard_notes: false };
         let captured_frame = std::sync::Mutex::new(frame.to_string());
         capture_main(page, &scope, &captured_frame, &settings, deadline, false, settle).await
     }
