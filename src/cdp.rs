@@ -60,7 +60,7 @@ pub fn error_of(error: &Value) -> CdpError {
     if message.contains("Session with given id not found") || message.contains("No target with given id") || message.contains("Target closed") {
         CdpError::TargetClosed
     } else {
-        CdpError::Protocol(match error.get("data").and_then(Value::as_str) {
+        CdpError::from_raw(match error.get("data").and_then(Value::as_str) {
             Some(data) => format!("{message}: {data}"),
             None => message,
         })
@@ -247,6 +247,7 @@ mod tests {
             CdpError::Protocol(message) => assert_eq!(message, "Cannot navigate: bad url"),
             other => panic!("{other:?}"),
         }
+        assert!(matches!(error_of(&json!({ "code": -32000, "message": "Detached while handling command." })), CdpError::Interrupted { reattached: false, .. }));
     }
 
     /// A fake Chrome on the other end of two pipes.

@@ -115,6 +115,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "futures-util",
  "getrandom 0.3.4",
  "libc",
  "png",
@@ -122,6 +123,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite 0.27.0",
  "windows-sys",
 ]
 

@@ -1,8 +1,8 @@
 # Vendored from browse
 
 These crates come from [browse](https://github.com/anomalyco/browse) (MIT, see [`LICENSE`](LICENSE)), at commit
-[`790318ffc350e5db63b8ce7b3ab6bfd3d474a293`](https://github.com/anomalyco/browse/tree/790318ffc350e5db63b8ce7b3ab6bfd3d474a293/rust/crates)
-(v0.5.2), from upstream's `rust/crates/`:
+[`024e1139d98f518e71fc98cf03513477c2c472a8`](https://github.com/anomalyco/browse/tree/024e1139d98f518e71fc98cf03513477c2c472a8/rust/crates)
+(v0.5.4), from upstream's `rust/crates/`:
 
 | Crate | What agent-browser uses it for |
 | --- | --- |
@@ -22,7 +22,8 @@ TOML), so `grep -rn "agent-browser:" vendor/browse` lists them. Besides those:
   its registry (`src/tools.rs`).
 - `browse-script` (`execute`, agent-written JavaScript run in QuickJS) is left out on purpose: every client gets the
   plain tools, so the server never runs code agents write.
-- `browse-page/js/generate.sh` is left out: it regenerates the page scripts from upstream's TypeScript tree.
+- `browse-page/js/generate.sh` and `browse-page/js/src/` are left out: they regenerate the page scripts from upstream's
+  TypeScript tree.
 
 ## Updating
 

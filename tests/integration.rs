@@ -591,7 +591,7 @@ async fn uploads_and_saves_files_and_returns_structured_results() {
     assert_eq!(files.structured, json!({ "value": ["a.txt:from disk"] }), "{}", files.text);
     let data = base64::engine::general_purpose::STANDARD.encode("inline bytes");
     let inline = server.call("upload", json!({ "tab": 1, "selector": "text=Choose file", "files": [{ "name": "b.txt", "data": data }] }), A).await;
-    assert_eq!(inline.structured["via"], "copy", "{}", inline.text);
+    assert_eq!(inline.structured["via"], "paths", "{}", inline.text);
     let files = server.call("eval", json!({ "tab": 1, "expression": read("hidden") }), A).await;
     assert_eq!(files.structured["value"], json!(["b.txt:inline bytes"]), "{}", files.text);
     let tabs = server.call("tabs", json!({}), A).await;
