@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use browse_cdp::{Cdp, CdpError, CdpEvent, CdpTabDriver};
-use browse_core::features_gen::{LAB_HOLD, LAB_INPUT_FRAME, LAB_SHIFT_ENTER, LAB_STALE_SNAPSHOT};
+use browse_core::features_gen::{LAB_HOLD, LAB_INPUT_FRAME, LAB_KEY_LAYOUTS, LAB_SHIFT_ENTER, LAB_STALE_SNAPSHOT};
 use browse_core::{Browser, HandoffResult, NetQuiet, NetQuietDisarm, TabDriver, TabId, TabInfo, TabOptions, TabState};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -426,7 +426,7 @@ impl Browser for AgentBrowser {
 }
 
 /// browse's Labs features that are always on here; the rest are always off.
-const LABS: &[&str] = &[LAB_HOLD, LAB_INPUT_FRAME, LAB_STALE_SNAPSHOT, LAB_SHIFT_ENTER];
+const LABS: &[&str] = &[LAB_HOLD, LAB_INPUT_FRAME, LAB_STALE_SNAPSHOT, LAB_SHIFT_ENTER, LAB_KEY_LAYOUTS];
 
 /// One tab's CDP: commands on its session (or a child session), and its events.
 pub struct TabCdp {
